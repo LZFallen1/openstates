@@ -17,8 +17,6 @@ TIMEZONE = pytz.timezone("US/Eastern")
 
 
 class NJBillScraper(Scraper, MDBMixin):
-    verify = False
-
     _bill_types = {
         "": "bill",
         "R": "resolution",
@@ -26,6 +24,8 @@ class NJBillScraper(Scraper, MDBMixin):
         "CR": "concurrent resolution",
     }
 
+    # PLEASE NOTE: the bills_web scraper uses the actions classifier instead of the below reference
+    # So if you make changes here, you may need to make changes to the actions.py classifier
     _actions = {
         "INT 1RA AWR 2RA": (
             "Introduced, 1st Reading without Reference, 2nd Reading",
@@ -380,125 +380,6 @@ class NJBillScraper(Scraper, MDBMixin):
             else:
                 bill.add_document_link(doc_name, htm_url)
 
-        # Votes
-        next_year = int(year_abr) + 1
-        vote_info_list = [
-            "A%s" % year_abr,
-            "A%s" % next_year,
-            "S%s" % year_abr,
-            "S%s" % next_year,
-            "CA%s-%s" % (year_abr, next_year),
-            "CS%s-%s" % (year_abr, next_year),
-        ]
-        # keep votes clean globally, a few votes show up in multiple files
-        votes = {}
-
-        for filename in vote_info_list:
-            s_vote_url = f"https://pub.njleg.state.nj.us/votes/{filename}.zip"
-            try:
-                s_vote_zip, resp = self.urlretrieve(s_vote_url)
-            except scrapelib.HTTPError:
-                self.warning("could not find %s" % s_vote_url)
-                continue
-            zippedfile = zipfile.ZipFile(s_vote_zip)
-            for vfile in ["%s.txt" % (filename), "%sEnd.txt" % (filename)]:
-                try:
-                    vote_file = io.TextIOWrapper(
-                        zippedfile.open(vfile, "r"), encoding="latin-1"
-                    )
-                except KeyError:
-                    #
-                    # Right, so, 2011 we have an "End" file with more
-                    # vote data than was in the original dump.
-                    #
-                    self.warning("No such file: %s" % (vfile))
-                    continue
-
-                vdict_file = csv.DictReader(vote_file)
-                if filename.startswith("A") or filename.startswith("CA"):
-                    chamber = "lower"
-                else:
-                    chamber = "upper"
-
-                if filename.startswith("C"):
-                    vote_file_type = "committee"
-                else:
-                    vote_file_type = "chamber"
-
-                for rec in vdict_file:
-                    if vote_file_type == "chamber":
-                        bill_id = rec["Bill"].strip()
-                        leg = rec["Full_Name"]
-
-                        date = rec["Session_Date"]
-                        action = rec["Action"]
-                        leg_vote = rec["Legislator_Vote"]
-                        vote_parts = (bill_id, chamber, action)
-                    else:
-                        bill_id = "%s%s" % (rec["Bill_Type"], rec["Bill_Number"])
-                        leg = rec["Name"]
-                        # drop time portion
-                        date = rec["Agenda_Date"].split()[0]
-                        # make motion readable
-                        action = self._com_vote_motions[rec["BillAction"]]
-                        # first char (Y/N) use [0:1] to ignore ''
-                        leg_vote = rec["LegislatorVote"][0:1]
-                        committee = rec["Committee_House"]
-                        vote_parts = (bill_id, chamber, action, committee)
-
-                    date = datetime.strptime(date, "%m/%d/%Y")
-                    vote_id = "_".join(vote_parts).replace(" ", "_")
-
-                    if len(action) == 0:
-                        self.warning(
-                            f"Action string is empty, so cannot save VoteEvent for vote {vote_id}"
-                        )
-                    else:
-                        if vote_id not in votes:
-                            votes[vote_id] = VoteEvent(
-                                start_date=TIMEZONE.localize(date),
-                                chamber=chamber,
-                                motion_text=action,
-                                classification="passage",
-                                result=None,
-                                bill=bill_dict[bill_id],
-                            )
-                            votes[vote_id].dedupe_key = vote_id
-                        if leg_vote == "Y":
-                            votes[vote_id].vote("yes", leg)
-                        elif leg_vote == "N":
-                            votes[vote_id].vote("no", leg)
-                        else:
-                            votes[vote_id].vote("other", leg)
-
-            # remove temp file
-            os.remove(s_vote_zip)
-
-            # Counts yes/no/other votes and saves overall vote
-            for vote in votes.values():
-                counts = collections.defaultdict(int)
-                for count in vote.votes:
-                    counts[count["option"]] += 1
-                vote.set_count("yes", counts["yes"])
-                vote.set_count("no", counts["no"])
-                vote.set_count("other", counts["other"])
-
-                # Veto override.
-                if vote.motion_text == "OVERRIDE":
-                    # Per the NJ leg's glossary, a veto override requires
-                    # 2/3ds of each chamber. 27 in the senate, 54 in the house.
-                    # http://www.njleg.state.nj.us/legislativepub/glossary.asp
-                    if "lower" in vote.bill:
-                        vote.result = "pass" if counts["yes"] >= 54 else "fail"
-                    elif "upper" in vote.bill:
-                        vote.result = "pass" if counts["yes"] >= 27 else "fail"
-                else:
-                    # Regular vote.
-                    vote.result = "pass" if counts["yes"] > counts["no"] else "fail"
-
-                vote.add_source("https://www.njleg.state.nj.us/downloads.asp")
-                yield vote
-
         # Actions
         bill_action_csv = self.to_csv("BILLHIST.TXT")
         actor_map = {"A": "lower", "G": "executive", "S": "upper"}
@@ -549,3 +430,143 @@ class NJBillScraper(Scraper, MDBMixin):
             # add sources
             bill.add_source("https://pub.njleg.state.nj.us/leg-databases/")
             yield bill
+
+        yield from self.scrape_votes(year_abr, bill_dict)
+
+    def scrape_votes(self, year_abr, bill_dict):
+        # Votes
+        next_year = int(year_abr) + 1
+        vote_info_list = [
+            "A%s" % year_abr,
+            "A%s" % next_year,
+            "S%s" % year_abr,
+            "S%s" % next_year,
+            "CA%s-%s" % (year_abr, next_year),
+            "CS%s-%s" % (year_abr, next_year),
+        ]
+        # keep votes clean globally, a few votes show up in multiple files
+        votes = {}
+        # track (vote_id, leg) pairs already recorded so a legislator's vote
+        # isn't re-appended if the same vote_id recurs in a later file
+        recorded_votes = set()
+
+        for filename in vote_info_list:
+            s_vote_url = f"https://pub.njleg.state.nj.us/votes/{filename}.zip"
+            try:
+                s_vote_zip, resp = self.urlretrieve(s_vote_url)
+            except scrapelib.HTTPError:
+                self.warning("could not find %s" % s_vote_url)
+                continue
+            zippedfile = zipfile.ZipFile(s_vote_zip)
+            for vfile in ["%s.txt" % (filename), "%sEnd.txt" % (filename)]:
+                try:
+                    vote_file = io.TextIOWrapper(
+                        zippedfile.open(vfile, "r"), encoding="latin-1"
+                    )
+                except KeyError:
+                    #
+                    # Right, so, 2011 we have an "End" file with more
+                    # vote data than was in the original dump.
+                    #
+                    self.warning("No such file: %s" % (vfile))
+                    continue
+
+                vdict_file = csv.DictReader(vote_file)
+                # the files have no roll call number; a legislator showing up
+                # again under the same bill/action/date means another roll call
+                roll_counts = collections.Counter()
+                if filename.startswith("A") or filename.startswith("CA"):
+                    chamber = "lower"
+                else:
+                    chamber = "upper"
+
+                if filename.startswith("C"):
+                    vote_file_type = "committee"
+                else:
+                    vote_file_type = "chamber"
+
+                for rec in vdict_file:
+                    if vote_file_type == "chamber":
+                        bill_id = rec["Bill"].strip()
+                        leg = rec["Full_Name"]
+
+                        date = rec["Session_Date"]
+                        action = rec["Action"]
+                        leg_vote = rec["Legislator_Vote"]
+                        vote_parts = (bill_id, chamber, action)
+                    else:
+                        bill_id = "%s%s" % (rec["Bill_Type"], rec["Bill_Number"])
+                        leg = rec["Name"]
+                        # drop time portion
+                        date = rec["Agenda_Date"].split()[0]
+                        # make motion readable
+                        action = self._com_vote_motions[rec["BillAction"]]
+                        # first char (Y/N) use [0:1] to ignore ''
+                        leg_vote = rec["LegislatorVote"][0:1]
+                        committee = rec["Committee_House"]
+                        vote_parts = (bill_id, chamber, action, committee)
+
+                    date = datetime.strptime(date, "%m/%d/%Y")
+                    vote_id = "_".join(
+                        vote_parts + (date.strftime("%Y-%m-%d"),)
+                    ).replace(" ", "_")
+                    roll = roll_counts[(vote_id, leg)]
+                    roll_counts[(vote_id, leg)] += 1
+                    if roll:
+                        vote_id += f"_{roll + 1}"
+
+                    if len(action) == 0:
+                        self.warning(
+                            f"Action string is empty, so cannot save VoteEvent for vote {vote_id}"
+                        )
+                    else:
+                        if bill_id not in bill_dict:
+                            self.warning("unknown bill %s in vote database" % bill_id)
+                            continue
+                        if vote_id not in votes:
+                            votes[vote_id] = VoteEvent(
+                                start_date=TIMEZONE.localize(date),
+                                chamber=chamber,
+                                motion_text=action,
+                                classification="passage",
+                                result=None,
+                                bill=bill_dict[bill_id],
+                            )
+                            votes[vote_id].dedupe_key = vote_id
+                        leg_key = (vote_id, leg)
+                        if leg_key not in recorded_votes:
+                            recorded_votes.add(leg_key)
+                            if leg_vote == "Y":
+                                votes[vote_id].vote("yes", leg)
+                            elif leg_vote == "N":
+                                votes[vote_id].vote("no", leg)
+                            else:
+                                votes[vote_id].vote("other", leg)
+
+            # remove temp file
+            os.remove(s_vote_zip)
+
+        # Counts yes/no/other votes and saves overall vote
+        for vote in votes.values():
+            counts = collections.defaultdict(int)
+            for count in vote.votes:
+                counts[count["option"]] += 1
+            vote.set_count("yes", counts["yes"])
+            vote.set_count("no", counts["no"])
+            vote.set_count("other", counts["other"])
+
+            # Veto override.
+            if vote.motion_text == "OVERRIDE":
+                # Per the NJ leg's glossary, a veto override requires
+                # 2/3ds of each chamber. 27 in the senate, 54 in the house.
+                # http://www.njleg.state.nj.us/legislativepub/glossary.asp
+                if "lower" in vote.bill:
+                    vote.result = "pass" if counts["yes"] >= 54 else "fail"
+                elif "upper" in vote.bill:
+                    vote.result = "pass" if counts["yes"] >= 27 else "fail"
+            else:
+                # Regular vote.
+                vote.result = "pass" if counts["yes"] > counts["no"] else "fail"
+
+            vote.add_source("https://www.njleg.state.nj.us/downloads.asp")
+            yield vote

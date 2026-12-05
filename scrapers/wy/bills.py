@@ -1,6 +1,10 @@
 import pytz
 import datetime
 import json
+import re
+from urllib.parse import urljoin
+
+import lxml.html
 
 from openstates.scrape import Scraper, Bill, VoteEvent
 from .actions import Categorizer
@@ -10,6 +14,12 @@ from utils import LXMLMixin
 
 
 TIMEZONE = pytz.timezone("US/Mountain")
+LSO_RE = re.compile(r"\b\d{2}LSO-\d{4,5}\b", re.IGNORECASE)
+PREFILE_RE = re.compile(
+    r"^(?P<identifier>\d{2}LSO-\d{4,5})\s+"
+    r"v(?P<version>\d+(?:\.\d+)*)\s+(?P<title>.+?)\s*$",
+    re.IGNORECASE,
+)
 _COMMITTEE_NAME_MAPPING = {
     "Agriculture": "Agriculture, State and Public Lands and Water Resources",
     "BlockChain/Technology": "Blockchain, Financial Technology and Digital Innovation Technology Select",
@@ -29,15 +39,134 @@ _COMMITTEE_NAME_MAPPING = {
 }
 
 
+def extract_lso(bill_text_html):
+    """Extract an LSO number from the HTML version of a bill's text."""
+    if not bill_text_html:
+        return None
+
+    page = lxml.html.fromstring(bill_text_html)
+    candidates = page.xpath("//title/text()")
+    candidates.extend(
+        span.text_content()
+        for span in page.xpath("//span[@style]")
+        if re.search(r"font-weight\s*:\s*bold", span.get("style"), re.IGNORECASE)
+    )
+    for candidate in candidates:
+        match = LSO_RE.search(candidate)
+        if match:
+            return match.group(0).upper()
+    return None
+
+
+def add_lso_relationship(bill, lso, legislative_session):
+    """Add an LSO relationship without applying bill ID normalization."""
+    bill.related_bills.append(
+        {
+            "identifier": lso,
+            "legislative_session": legislative_session,
+            "relation_type": "replaces",
+        }
+    )
+
+
 class WYBillScraper(Scraper, LXMLMixin):
     categorizer = Categorizer()
     chamber_abbrev_map = {"H": "lower", "S": "upper"}
     is_special = False
 
-    def scrape(self, chamber=None, session=None):
+    def scrape(self, chamber=None, session=None, prefiles=True):
+        if isinstance(prefiles, str):
+            prefiles = prefiles.lower() not in {"0", "false", "no"}
+        session_details = next(
+            each
+            for each in self.jurisdiction.legislative_sessions
+            if each["identifier"] == session
+        )
+        if prefiles:
+            session_year = session_details["start_date"][:4]
+            yield from self.scrape_prefiles(session, session_year)
+
         chambers = [chamber] if chamber is not None else ["upper", "lower"]
         for chamber in chambers:
             yield from self.scrape_chamber(chamber, session)
+
+    @staticmethod
+    def _draft_documents(committee_data):
+        for meeting in committee_data.get("meetingDraftBills", []):
+            for agenda in meeting.get("meetingAgendas", []):
+                documents = list(agenda.get("meetingDocuments", []))
+                for sub_agenda in agenda.get("subAgendaItems", []):
+                    documents.extend(sub_agenda.get("meetingDocuments", []))
+                for document in documents:
+                    if document.get("isCommitteeBillDraft"):
+                        yield document
+
+    def scrape_prefiles(self, session, session_year):
+        source_url = f"https://wyoleg.gov/Legislation/committeeBills/{session_year}"
+        data_url = (
+            "https://api.wyoleg.gov/v1/BillInformation/"
+            f"GetCommitteeBills/{session_year}"
+        )
+        response = self.get(data_url)
+        committee_groups = json.loads(response.content.decode("utf-8"))
+        prefiles = {}
+
+        for committee_data in committee_groups:
+            sponsor = committee_data["committeeDetail"]["fullName"].strip()
+            for document in self._draft_documents(committee_data):
+                match = PREFILE_RE.match(document.get("title", "").strip())
+                if not match:
+                    self.warning(
+                        "Skipping unrecognized Wyoming prefile title: %s",
+                        document.get("title"),
+                    )
+                    continue
+
+                values = match.groupdict()
+                identifier = values["identifier"].upper()
+                version = values["version"]
+                version_order = tuple(int(part) for part in version.split("."))
+                title = values["title"].strip()
+
+                if identifier not in prefiles:
+                    bill = Bill(
+                        identifier=identifier,
+                        legislative_session=session,
+                        title=title,
+                        chamber="legislature",
+                        classification="proposed bill",
+                    )
+                    bill.add_source(source_url)
+                    prefiles[identifier] = {
+                        "bill": bill,
+                        "sponsors": set(),
+                        "latest_version": version_order,
+                    }
+
+                prefile = prefiles[identifier]
+                bill = prefile["bill"]
+                if version_order > prefile["latest_version"]:
+                    bill.title = title
+                    prefile["latest_version"] = version_order
+
+                if sponsor not in prefile["sponsors"]:
+                    bill.add_sponsorship(
+                        name=sponsor,
+                        classification="sponsor",
+                        entity_type="organization",
+                        primary=True,
+                    )
+                    prefile["sponsors"].add(sponsor)
+
+                bill.add_version_link(
+                    note=f"LSO v{version}",
+                    url=urljoin("https://wyoleg.gov/", document["documentUrl"]),
+                    media_type="application/pdf",
+                    on_duplicate="ignore",
+                )
+
+        for prefile in prefiles.values():
+            yield prefile["bill"]
 
     def scrape_chamber(self, chamber, session):
         chamber_abbrev = {"upper": "S", "lower": "H"}[chamber]
@@ -90,7 +219,7 @@ class WYBillScraper(Scraper, LXMLMixin):
         except scrapelib.HTTPError:
             return None
 
-        chamber = "lower" if bill_json["bill"][0] else "upper"
+        chamber = self.chamber_abbrev_map[bill_json["bill"][0]]
 
         bill = Bill(
             identifier=bill_json["bill"],
@@ -114,6 +243,11 @@ class WYBillScraper(Scraper, LXMLMixin):
             )
 
         bill.add_source(source_url)
+
+        lso = extract_lso(bill_json.get("currentBillHTML"))
+        if lso:
+            bill.extras["LSO"] = lso
+            add_lso_relationship(bill, lso, session)
 
         for action_json in bill_json["billActions"]:
             utc_action_date = self.parse_local_date(action_json["statusDate"])
@@ -205,7 +339,10 @@ class WYBillScraper(Scraper, LXMLMixin):
                 )
             # add versions of the bill text
             version = bill.add_version_link(
-                note=title, url=url, media_type="application/pdf"
+                note=title,
+                url=url,
+                classification="amendment",
+                media_type="application/pdf",
             )
             version["extras"] = {
                 "amendmentNumber": amendment["amendmentNumber"],
@@ -231,8 +368,22 @@ class WYBillScraper(Scraper, LXMLMixin):
                 chamber=sp_chamber,
             )
 
-        if bill_json["summary"]:
-            bill.add_abstract(note="summary", abstract=bill_json["summary"])
+        # The API's "summary"/"digest" fields are only PDF paths (e.g.
+        # "2026/Summaries/HB0002.pdf"), not usable text. The actual text of
+        # each is served as HTML in the "digestHTML"/"summaryHTML" fields, so
+        # we extract the abstract text from those instead.
+        #
+        # The digest contains the "AN ACT ..." (or "A JOINT RESOLUTION ...")
+        # clause -- a concise description of the bill -- which we use as the
+        # primary abstract. The summary is a longer plain-language explanation
+        # that we add as a secondary abstract when available.
+        digest_abstract = self.extract_digest(bill_json.get("digestHTML"))
+        if digest_abstract:
+            bill.add_abstract(note="digest", abstract=digest_abstract)
+
+        summary_abstract = self.extract_summary(bill_json.get("summaryHTML"))
+        if summary_abstract:
+            bill.add_abstract(note="summary", abstract=summary_abstract)
 
         if bill_json["enrolledNumber"]:
             bill.extras["wy_enrolled_number"] = bill_json["enrolledNumber"]
@@ -250,6 +401,22 @@ class WYBillScraper(Scraper, LXMLMixin):
             yield from self.scrape_vote(bill, vote_json, session)
 
         yield bill
+
+    @staticmethod
+    def _split_voter_names(raw):
+        """Split WY's comma-joined voter list, re-merging a bare initial
+        (e.g. "Brown, G, Brown, L, Campbell, E") back onto the preceding
+        surname instead of treating it as its own voter."""
+        names = []
+        for token in (raw or "").split(","):
+            token = token.strip()
+            if not token:
+                continue
+            if names and re.match(r"^[A-Z]\.?$", token):
+                names[-1] = "{}, {}".format(names[-1], token)
+            else:
+                names.append(token)
+        return names
 
     def scrape_vote(self, bill, vote_json, session):
 
@@ -278,33 +445,23 @@ class WYBillScraper(Scraper, LXMLMixin):
         v.set_count("excused", vote_json["excusedVotesCount"])
         v.set_count("other", vote_json["conflictVotesCount"])
 
-        for name in vote_json["yesVotes"].split(","):
-            if name:
-                name = name.strip()
-                v.yes(name)
+        for name in self._split_voter_names(vote_json["yesVotes"]):
+            v.yes(name)
 
-        for name in vote_json["noVotes"].split(","):
-            if name:
-                name = name.strip()
-                v.no(name)
+        for name in self._split_voter_names(vote_json["noVotes"]):
+            v.no(name)
 
         # add votes with other classifications
         # option can be 'yes', 'no', 'absent',
         # 'abstain', 'not voting', 'paired', 'excused'
-        for name in vote_json["absentVotes"].split(","):
-            if name:
-                name = name.strip()
-                v.vote(option="absent", voter=name)
+        for name in self._split_voter_names(vote_json["absentVotes"]):
+            v.vote(option="absent", voter=name)
 
-        for name in vote_json["excusedVotes"].split(","):
-            if name:
-                name = name.strip()
-                v.vote(option="excused", voter=name)
+        for name in self._split_voter_names(vote_json["excusedVotes"]):
+            v.vote(option="excused", voter=name)
 
-        for name in vote_json["conflictVotes"].split(","):
-            if name:
-                name = name.strip()
-                v.vote(option="other", voter=name)
+        for name in self._split_voter_names(vote_json["conflictVotes"]):
+            v.vote(option="other", voter=name)
 
         source_url = "https://lso.wyoleg.gov/Legislation/{}/{}".format(
             session, vote_json["billNumber"]
@@ -312,6 +469,61 @@ class WYBillScraper(Scraper, LXMLMixin):
         v.add_source(source_url)
 
         yield v
+
+    @staticmethod
+    def _html_to_text(raw_html):
+        """Strip tags from an API HTML field and collapse whitespace."""
+        if not raw_html:
+            return ""
+        text = lxml.html.fromstring(raw_html).text_content()
+        return " ".join(text.split())
+
+    def extract_digest(self, digest_html):
+        """Pull the "AN ACT ..." clause out of the digest HTML.
+
+        The digest HTML contains the bill number, sponsors, the enacting
+        clause, and then the action history. We only want the enacting clause,
+        which starts with "AN ACT" (bills) or "A JOINT RESOLUTION"
+        (resolutions) and runs up to the first date in the action history.
+        """
+        text = self._html_to_text(digest_html)
+        if not text:
+            return None
+
+        match = re.search(
+            r"((?:AN ACT|A JOINT RESOLUTION).*?)(?=\s+\d{1,2}/\d{1,2}/\d{4})",
+            text,
+        )
+        if not match:
+            # No trailing action-history date to bound the clause; fall back to
+            # everything from the enacting clause onward.
+            match = re.search(r"(?:AN ACT|A JOINT RESOLUTION).*", text)
+            return match.group(0).strip() if match else None
+
+        return match.group(1).strip()
+
+    def extract_summary(self, summary_html):
+        """Pull the plain-language summary out of the summary HTML.
+
+        The summary HTML is a form with several labeled fields; the descriptive
+        text lives under the "Summary/Major Elements:" label. We also drop the
+        boilerplate disclaimer that the Legislative Service Office appends.
+        """
+        text = self._html_to_text(summary_html)
+        if not text:
+            return None
+
+        match = re.search(r"Summary/Major Elements:\s*(.*)", text)
+        if not match:
+            return None
+
+        summary = match.group(1).strip()
+        # Remove the trailing LSO disclaimer if present.
+        summary = re.split(
+            r"\s*The above summary is not an official publication",
+            summary,
+        )[0].strip()
+        return summary or None
 
     def parse_local_date(self, date_str):
         # provided dates are ISO 8601, but in mountain time

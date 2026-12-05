@@ -6,11 +6,12 @@ from utils.events import match_coordinates
 from spatula import HtmlPage, URL, XPath, SelectorError, PdfPage
 
 import dateutil
+from dateutil import tz
 import pytz
 import re
 
 
-cal_weekly_events = "http://wapp.capitol.tn.gov/apps/schedule/WeeklyView.aspx"
+cal_weekly_events = "https://wapp.capitol.tn.gov/apps/schedule/WeeklyView.aspx"
 cal_chamber_text = {"upper": "Senate", "lower": "House", "other": "Joint"}
 
 bill_id_re = re.compile(r"(SJR|HB|HR|SB|HJR|SR)\s{0,3}0*(\d+)")
@@ -37,7 +38,7 @@ class AgendaHtml(HtmlPage):
                 # Skip floor session
                 if "floor" in page.text_content().lower():
                     continue
-                yield from AgendaHtml(source=URL(page.get("href"))).do_scrape()
+                yield AgendaHtml(source=URL(page.get("href")))
 
         except SelectorError:
             # The page contains a list of bills and has
@@ -55,7 +56,7 @@ class AgendaPdf(PdfPage):
 class TNEventScraper(Scraper, LXMLMixin):
     _tz = pytz.timezone("US/Central")
     _utc = pytz.timezone("UTC")
-    _tzmapping = {"CST": "US/Central"}
+    _tzmapping = {"CST": tz.gettz("US/Central"), "CDT": tz.gettz("US/Central")}
 
     def scrape(self, chamber=None):
         if chamber:
@@ -66,6 +67,10 @@ class TNEventScraper(Scraper, LXMLMixin):
     def scrape_chamber(self, chamber=None):
         # If chamber is None, don't exclude any events from the results based on chamber
         chmbr = cal_chamber_text.get(chamber)
+
+        # TN has some duplicate events listed on the same day, so we need to dedupe
+        # (and some don't have a real dedupe key)
+        events_found = []
 
         cal_urls = [cal_weekly_events]
         today = dt.date.today()
@@ -138,6 +143,16 @@ class TNEventScraper(Scraper, LXMLMixin):
                         if when.tzinfo is None:
                             when = self._tz.localize(when)
 
+                    # Do a duplicate check (see note above)
+                    unofficial_dupe_key = f"{description}{when}{location}"
+                    if unofficial_dupe_key in events_found:
+                        self.logger.info(
+                            f"Skipping duplicate event {unofficial_dupe_key}"
+                        )
+                        continue
+                    else:
+                        events_found.append(unofficial_dupe_key)
+
                     event = Event(
                         name=description,
                         start_date=when,
@@ -158,7 +173,9 @@ class TNEventScraper(Scraper, LXMLMixin):
                                 media_type="application/pdf",
                                 on_duplicate="ignore",
                             )
-                            for bill in AgendaPdf(source=agenda_url).do_scrape():
+                            for bill in AgendaPdf(source=agenda_url).do_scrape(
+                                scraper=self
+                            ):
                                 event.add_bill(bill)
                         else:
                             event.add_document(
@@ -170,7 +187,9 @@ class TNEventScraper(Scraper, LXMLMixin):
                             event.dedupe_key = re.search(
                                 r"ID=(\d*)&", agenda_url
                             ).group(1)
-                            for bill in AgendaHtml(source=agenda_url).do_scrape():
+                            for bill in AgendaHtml(source=agenda_url).do_scrape(
+                                scraper=self
+                            ):
                                 event.add_bill(bill)
 
                     match_coordinates(event, {"600 Dr. Martin": (36.16633, -86.78418)})

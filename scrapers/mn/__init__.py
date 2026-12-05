@@ -2,7 +2,6 @@ from utils import url_xpath
 from openstates.scrape import State
 
 from .bills import MNBillScraper
-from .vote_events import MNVoteScraper
 from .events import MNEventScraper
 
 """
@@ -20,7 +19,6 @@ sense to get vote data from the bill pages.
 class Minnesota(State):
     scrapers = {
         "bills": MNBillScraper,
-        "votes": MNVoteScraper,
         "events": MNEventScraper,
     }
     legislative_sessions = [
@@ -237,7 +235,17 @@ class Minnesota(State):
             "start_date": "2025-06-08",
             # TODO: update end_date
             "end_date": "2025-12-31",
-            "active": True,
+            "active": False,
+        },
+        {
+            "_scraped_name": "95th Legislature, 2027-2028",
+            "classification": "primary",
+            "identifier": "2027-2028",
+            "name": "2027-2028 Regular Session",
+            "start_date": "2027-01-12",
+            # TODO: update end_date
+            "end_date": "2028-05-01",
+            "active": False,
         },
     ]
     ignored_scraped_sessions = [
@@ -262,7 +270,7 @@ class Minnesota(State):
 
     def get_session_list(self):
         return url_xpath(
-            "https://www.revisor.mn.gov/bills/" "status_search.php?body=House",
+            "https://www.revisor.mn.gov/bills/status_search.php?body=House",
             '//select[@name="session"]/option/text()',
             False,  # SSL verification failing in MN due to missing intermediate cert
         )

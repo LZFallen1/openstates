@@ -1,5 +1,7 @@
 import re
 import datetime
+import functools
+import zoneinfo
 import urllib.parse
 import lxml.html
 from collections import defaultdict
@@ -7,10 +9,11 @@ from io import BytesIO
 
 from openstates.scrape import Scraper, Bill, VoteEvent as Vote
 
-from utils import LXMLMixin
+from utils import LXMLMixin, SSLRetryMixin
 
 import fitz
 import requests
+import scrapelib
 from urllib3.exceptions import InsecureRequestWarning
 
 
@@ -18,7 +21,7 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 # Base URL for the details of a given bill.
 BILL_DETAIL_URL_BASE = "https://www.revisor.mn.gov/bills/"
-BILL_DETAIL_URL = "https://www.revisor.mn.gov/bills/bill.php" "?b=%s&f=%s&ssn=0&y=%s"
+BILL_DETAIL_URL = "https://www.revisor.mn.gov/bills/bill.php?b=%s&f=%s&ssn=0&y=%s"
 
 # The versions of a bill use a different base URL.
 VERSION_URL_BASE = "https://www.revisor.mn.gov/bills/"
@@ -65,7 +68,25 @@ SITE_IDS = {
     "2025s1": "1942025",
 }
 
-version_re = re.compile(r".+,\s+(.+):.+Session.+\)\s+Posted on\s+(.+)")
+# house.mn.gov SessionKey values, used to look up House roll calls
+HOUSE_VOTE_SESSION_KEYS = {
+    "2019-2020": "249",
+    "2020s1": "252",
+    "2020s2": "253",
+    "2020s3": "254",
+    "2020s4": "255",
+    "2020s5": "256",
+    "2020s6": "258",
+    "2020s7": "259",
+    "2021-2022": "257",
+    "2023-2024": "300",
+    "2025-2026": "302",
+    "2025s1": "304",
+}
+
+bill_link_number_re = re.compile(r"([A-Z]+)0*([1-9]+[0-9]*)")
+
+version_date_re = re.compile(r"Posted on\s+(.+)")
 
 
 def ensure_url_fully_qualified(url):
@@ -74,11 +95,11 @@ def ensure_url_fully_qualified(url):
     return url
 
 
-class MNBillScraper(Scraper, LXMLMixin):
+class MNBillScraper(SSLRetryMixin, Scraper, LXMLMixin):
     # For testing purposes, this will do a lite version of things.  If
     # testing_bills is set, only these bills will be scraped.  Use SF0077
     testing = False
-    testing_bills = ["HF2184"]
+    testing_bills = ["SR83"]
     testing_year = "2025"
 
     # Regular expressions to match category of actions
@@ -116,12 +137,33 @@ class MNBillScraper(Scraper, LXMLMixin):
         ("Received from", "introduction"),
     )
 
-    def scrape(self, session=None, chamber=None):
+    def scrape(
+        self,
+        session=None,
+        chamber=None,
+        bill_type=None,
+        bill_num_start=None,
+        bill_num_end=None,
+        bill_has_action_since=None,
+    ):
         """
         Scrape all bills for a given chamber and a given session.
 
         This method uses the legislature's search page to collect all the bills
         for a given chamber and session.
+
+        :param session: Legislative session identifier (e.g. "2025-2026", "2025s1").
+            Defaults to the current session if not provided.
+        :param chamber: "upper" (Senate) or "lower" (House). Scrapes both chambers
+            if not provided.
+        :param bill_type: Limit scraping to a single bill type: "bill", "concurrent",
+            or "resolution". Scrapes all three types if not provided.
+        :param bill_num_start: First bill number to include (inclusive). Defaults in logic to 1.
+            Useful for partial scrapes or resuming interrupted runs.
+        :param bill_num_end: Last bill number to include (exclusive). Defaults in logic to 10000.
+            Useful for partial scrapes or resuming interrupted runs.
+        :param bill_has_action_since: If provided, only bills with a last-action date on or
+            after this date are scraped. Format: "today" or "YYYY-MM-DD" (e.g. "2026-01-01").
         """
         # If testing, print a message
         if self.is_testing():
@@ -130,13 +172,14 @@ class MNBillScraper(Scraper, LXMLMixin):
         # SSL broken as of Jan 2020
         self.verify = False
 
+        self._house_vote_bills = self.house_vote_bills(session)
+
         chambers = [chamber] if chamber else ["upper", "lower"]
         for chamber in chambers:
-            # Get bill topics for matching later
-            self.get_bill_topics(chamber, session)
-
             # If testing and certain bills to test, only test those
             if self.is_testing() and len(self.testing_bills) > 0:
+                # Get bill topics for matching later
+                self.get_bill_topics(chamber, session)
                 for b in self.testing_bills:
                     bill_url = BILL_DETAIL_URL % (
                         self.search_chamber(chamber),
@@ -152,7 +195,18 @@ class MNBillScraper(Scraper, LXMLMixin):
                 return
             else:
                 # Find list of all bills
-                bills = self.get_full_bill_list(chamber, session)
+                bills = self.get_full_bill_list(
+                    chamber,
+                    session,
+                    bill_type,
+                    bill_num_start,
+                    bill_num_end,
+                    bill_has_action_since,
+                )
+
+                # Get bill topics for matching later, ONLY if we have bills to match them to
+                if len(bills) > 0:
+                    self.get_bill_topics(chamber, session)
 
                 # Get each bill
                 for b in bills:
@@ -160,33 +214,89 @@ class MNBillScraper(Scraper, LXMLMixin):
                         chamber, session, b["bill_url"], b["version_url"]
                     )
 
-    def get_full_bill_list(self, chamber, session):
+    def get_full_bill_list(
+        self,
+        chamber,
+        session,
+        bill_type=None,
+        bill_num_start=None,
+        bill_num_end=None,
+        bill_has_action_since=None,
+    ):
         """
         Uses the legislator search to get a full list of bills.  Search page
         returns a maximum of 500 results.
+
+        :param chamber: "upper" (Senate) or "lower" (House).
+        :param session: Legislative session identifier (e.g. "2025-2026", "2025s1").
+        :param bill_type: Limit results to a single bill type: "bill", "concurrent",
+            or "resolution". Fetches all three types if not provided.
+        :param bill_num_start: First bill number in the range to fetch (inclusive).
+            Defaults in logic to 1.
+        :param bill_num_end: Last bill number in the range to fetch (exclusive).
+            Defaults in logic to 10000. When both ``bill_num_start`` and ``bill_num_end`` are
+            given, the search stride is capped to the size of that range.
+        :param bill_has_action_since: If provided, skip any bill whose last-action date is
+            before this date. Format: "today" or "YYYY-MM-DD" (e.g. "2026-01-01").
+        :returns: List of dicts, each with ``bill_url`` and ``version_url`` keys.
         """
         search_chamber = self.search_chamber(chamber)
         search_session = self.search_session(session)
         total_rows = list()
         bills = []
         stride = 500
-        start = 0
+
+        if bill_num_start is None:
+            bill_num_start = 1
+        else:
+            bill_num_start = int(bill_num_start)
 
         # If testing, only do a few
-        total = 300 if self.is_testing() else 10000
+        if self.is_testing():
+            bill_num_start = 1
+            bill_num_end = 300
+        elif bill_num_start and bill_num_end:
+            bill_num_end = int(bill_num_end)
+            total_num = bill_num_end - bill_num_start
+            if total_num < stride:
+                stride = total_num
+        elif bill_num_end is None:
+            bill_num_end = 10000
+        else:
+            bill_num_end = int(bill_num_end)
+
+        if bill_type is None:
+            bill_types = ["bill", "concurrent", "resolution"]
+        else:
+            bill_types = [bill_type]
+
+        if bill_has_action_since is not None:
+            if bill_has_action_since == "today":
+                # special case value, we translate this to today's date
+                action_since_date = datetime.datetime.now(
+                    zoneinfo.ZoneInfo("America/Chicago")
+                ).date()
+            else:
+                action_since_date = datetime.date.fromisoformat(bill_has_action_since)
+            self.logger.info(
+                f"Scraping only bills with action equal to or greater than {action_since_date}"
+            )
+        else:
+            action_since_date = None
 
         # Get total list of rows
-        for bill_type in ("bill", "concurrent", "resolution"):
-            for start in range(0, total, stride):
+        for current_bill_type in bill_types:
+            for start in range(bill_num_start, bill_num_end, stride):
                 # body: "House" or "Senate"
                 # session: legislative session id
-                # bill: Range start-end (e.g. 1-10)
+                # bill: Range start-end (e.g. 1-10), inclusive. The search caps at
+                # 500 rows sorted high to low, so a 501-wide range drops its first bill
                 url = BILL_SEARCH_URL % (
                     search_chamber,
                     search_session,
                     start,
-                    start + stride,
-                    bill_type,
+                    start + stride - 1,
+                    current_bill_type,
                 )
                 # Parse HTML
                 html = self.get(url, verify=False).text
@@ -203,6 +313,14 @@ class MNBillScraper(Scraper, LXMLMixin):
         # Go through each row found
         for row in total_rows:
             bill = {}
+
+            # Fourth column: bill last action date — filter if bill_has_action_since is set
+            if action_since_date is not None:
+                bill_last_action_string = row.xpath("td[4]/a/text()")
+                if bill_last_action_string:
+                    bill_last_action_date = self.parse_dates(bill_last_action_string[0])
+                    if bill_last_action_date < action_since_date:
+                        continue
 
             # Second column: status link
             bill_details_link = row.xpath("td[2]/a")[0]
@@ -236,7 +354,7 @@ class MNBillScraper(Scraper, LXMLMixin):
         chamber = "upper" if chamber.lower() == "senate" else chamber
 
         # Get html and parse
-        doc = self.lxmlize(bill_detail_url)
+        doc = self.lxmlize(bill_detail_url, verify=False)
 
         # Check if bill hasn't been transmitted to the other chamber yet
         transmit_check = self.get_node(
@@ -266,9 +384,9 @@ class MNBillScraper(Scraper, LXMLMixin):
             long_desc_url = self.get_node(
                 doc, '//a[text()[contains(.,"Long Description")]]/@href'
             )
-            long_desc_page = self.lxmlize(long_desc_url)
+            long_desc_page = self.lxmlize(long_desc_url, verify=False)
             long_desc_text = self.get_node(
-                long_desc_page, "//h1/" "following-sibling::p/text()"
+                long_desc_page, "//h1/following-sibling::p/text()"
             )
             if long_desc_text is not None:
                 bill_title = long_desc_text.strip()
@@ -309,6 +427,11 @@ class MNBillScraper(Scraper, LXMLMixin):
         for vote in votes:
             yield vote
 
+        if bill.identifier in self._house_vote_bills:
+            yield from self.scrape_votes(
+                session, bill.identifier, self._house_vote_bills[bill.identifier]
+            )
+
         yield bill
 
     def get_bill_topics(self, chamber, session):
@@ -324,7 +447,8 @@ class MNBillScraper(Scraper, LXMLMixin):
             search_chamber,
             search_session,
         )
-        html = self.get(url, verify=False).text
+        topic_list_result = self.get(url, verify=False)
+        html = topic_list_result.text
         doc = lxml.html.fromstring(html)
 
         # For testing purposes, we don't really care about getting
@@ -343,7 +467,8 @@ class MNBillScraper(Scraper, LXMLMixin):
                 "&topic[]=%s&submit_topic=GO"
                 % (BILL_DETAIL_URL_BASE, search_chamber, search_session, value)
             )
-            opt_html = self.get(opt_url, verify=False).text
+            response = self.get(opt_url, verify=False)
+            opt_html = response.text
             opt_doc = lxml.html.fromstring(opt_html)
             for bill in opt_doc.xpath("//table/tbody/tr/td[2]/a/text()"):
                 bill = self.make_bill_id(bill)
@@ -361,7 +486,11 @@ class MNBillScraper(Scraper, LXMLMixin):
     def parse_dates(self, datestr):
         # Fixing a typo in source data on following URL
         # https://www.revisor.mn.gov/bills/bill.php?b=House&f=HF2184&ssn=0&y=2025
-        datestr = datestr.replace("/225", "/2025")
+        datestr = (
+            datestr.replace("/225", "/2025")
+            .replace("/226", "/2026")
+            .replace("05/272026", "05/27/2026")
+        )
         date_formats = ["%m/%d/%Y", "%m/%d/%y"]
         for fmt in date_formats:
             try:
@@ -489,15 +618,24 @@ class MNBillScraper(Scraper, LXMLMixin):
             elif len(page_links) > 0:
                 pages.append(page_links[0])
 
-            # TODO: add votes back in once not broken
             # Try to extract vote
-            # senate vote only, house votes are scraped by the vote_event.py scraper
-            # if current_chamber == "upper":
-            #     vote = self.extract_vote_from_action(
-            #         bill, bill_action, current_chamber, row, pages
-            #     )
-            #     if vote:
-            #         votes.append(vote)
+            # senate vote only, house votes come from house.mn.gov (scrape_votes)
+            if current_chamber == "upper":
+                try:
+                    vote = self.extract_vote_from_action(
+                        bill, bill_action, current_chamber, row, pages
+                    )
+                except Exception as e:
+                    # Senate journal vote links/pages are occasionally malformed
+                    # or point at content that doesn't parse as expected. Don't let
+                    # one bad vote link take down the whole bill scrape for it.
+                    self.warning(
+                        f"{bill.identifier}: failed to extract Senate vote from "
+                        f"action {bill_action['action_text']!r}: {e}"
+                    )
+                    vote = None
+                if vote:
+                    votes.append(vote)
 
         return bill_actions, votes
 
@@ -609,97 +747,67 @@ class MNBillScraper(Scraper, LXMLMixin):
 
     def extract_versions(self, bill, doc):
         # Get all versions of the bill.
-        version_rows = doc.xpath("//div[@id='versions']/table/tr[td]")
+        version_rows = doc.xpath("//div[@id='versions']/table//tr[td]")
 
         # If there is NOT a 'Version List' expander to show versions table,
         #  this gets versions from link on page that follows the label
         #  "Current bill text:"
         if not version_rows:
+            current = doc.xpath("//div[contains(text(), 'Current bill text')]/a[1]")[0]
+            current_html_url = current.xpath("@href")[0]
+            # if senate resolution, rewrite URL to avoid weird HTTP server errros
+            if "https://www.revisor.mn.gov/bills/text.php" in current_html_url and (
+                "sc" in bill.identifier.lower() or "sr" in bill.identifier.lower()
+            ):
+                current_html_url = self.rewrite_senate_resolution_url(current_html_url)
+            # like the old bare requests.get, still parse whatever an error page returns
             try:
-                current = doc.xpath(
-                    "//div[contains(text(), 'Current bill text')]/a[1]"
-                )[0]
-                current_html_url = current.xpath("@href")[0]
-                # if senate resolution, rewrite URL to avoid weird HTTP server errros
-                if (
-                    "https://www.revisor.mn.gov/bills/text.php" in current_html_url
-                    and (
-                        "sc" in bill.identifier.lower()
-                        or "sr" in bill.identifier.lower()
-                    )
-                ):
-                    current_html_url = self.rewrite_senate_resolution_url(
-                        current_html_url
-                    )
-                current_response = requests.get(current_html_url, verify=False)
-                current_content = lxml.html.fromstring(current_response.content)
+                current_response = self.get(current_html_url, verify=False)
+            except scrapelib.HTTPError as e:
+                current_response = e.response
+            current_content = lxml.html.fromstring(current_response.content)
 
-                pdf_xpath = ".//a[contains(text(), 'Authors and Status')]/../following-sibling::td/a"
+            other_page_version_rows = current_content.xpath(
+                "//div[@id='versions']/table/tbody/tr"
+            )
 
-                current_pdf_url = current_content.xpath(pdf_xpath)[0].xpath("@href")[0]
-                current_pdf_url = ensure_url_fully_qualified(current_pdf_url)
+            for version_row in other_page_version_rows:
+                # Should be two links in the first TD, text of first one is version name
+                vers_title = version_row.xpath(".//td[1]/a/text()")[0]
+                vers_posted_on = version_row.xpath(".//td[2]/text()")[0]
+                date_match = version_date_re.search(vers_posted_on)
+                raw_date = date_match[1]
+                vers_day = datetime.datetime.strptime(raw_date, "%m/%d/%Y").date()
 
-                vers_list = [
-                    x
-                    for x in current_content.xpath(".//b")
-                    if "Posted on" in x.getparent().text_content()
-                ]
+                href = version_row.xpath(".//td[1]/a/@href")[0]
 
-                for vers in vers_list:
-                    vers_descriptor = vers.getparent().text_content().strip()
-                    title_date_match = version_re.search(vers_descriptor)
-                    if not title_date_match:
-                        continue
-                    raw_title, raw_date = title_date_match.groups()
-                    vers_title = (
-                        "Introduction"
-                        if "introduced" in raw_title.lower()
-                        else raw_title
-                    )
-                    vers_day = datetime.datetime.strptime(raw_date, "%B %d, %Y").date()
+                vers_html_url = href
+                vers_html_url = ensure_url_fully_qualified(vers_html_url)
+                vers_pdf_url = f"{vers_html_url}pdf/"
 
-                    href = vers.getparent().xpath("@href")
-                    # If parent element has href, that means it is a link
-                    # to an additional version, and the below conditional block
-                    # gets the html and pdf urls for that version
-                    if href:
-                        vers_html_url = href[0]
-                        vers_html_url = ensure_url_fully_qualified(vers_html_url)
-                        vers_response = requests.get(vers_html_url, verify=False)
-                        vers_content = lxml.html.fromstring(vers_response.content)
-                        vers_pdf_url = vers_content.xpath(pdf_xpath)[0].xpath("@href")[
-                            0
-                        ]
-                        vers_pdf_url = ensure_url_fully_qualified(vers_pdf_url)
-
-                    # If parent element does not have href, it is current version
-                    else:
-                        vers_html_url = current_html_url
-                        vers_pdf_url = current_pdf_url
-
-                    bill.add_version_link(
-                        vers_title,
-                        vers_html_url,
-                        date=vers_day,
-                        media_type="text/html",
-                        on_duplicate="ignore",
-                    )
-                    bill.add_version_link(
-                        vers_title,
-                        vers_pdf_url,
-                        date=vers_day,
-                        media_type="application/pdf",
-                        on_duplicate="ignore",
-                    )
-
-            except IndexError:
-                self.warning(f"No versions were found for {bill.identifier}")
+                bill.add_version_link(
+                    vers_title,
+                    vers_html_url,
+                    date=vers_day,
+                    media_type="text/html",
+                    on_duplicate="ignore",
+                )
+                bill.add_version_link(
+                    vers_title,
+                    vers_pdf_url,
+                    date=vers_day,
+                    media_type="application/pdf",
+                    on_duplicate="ignore",
+                )
 
         # Otherwise if there IS a 'Version List' to show versions table
         for row in version_rows:
             html_link = row.xpath("td[1]/a")[0]
             version_title = html_link.text_content().strip().replace("  ", " ")
-            version_day = row.xpath("td[3]/text()")[0].strip()
+            # 'Posted on <date>' can be in td[2] or td[3]
+            version_day = row.xpath(".//td[contains(text(),'Posted')]/text()")[
+                0
+            ].strip()
             version_day = version_day.replace("Posted on", "").strip()
             version_day = datetime.datetime.strptime(version_day, "%m/%d/%Y").date()
             html_url = html_link.xpath("@href")[0]
@@ -722,13 +830,18 @@ class MNBillScraper(Scraper, LXMLMixin):
 
         return bill
 
+    # one Senate journal PDF (1-2.4MB) holds every roll call of that day
+    @functools.cache
+    def get_journal_pdf(self, url):
+        return self.get(url).content
+
     def extract_vote_from_action(self, bill, action, chamber, action_row, pages):
         """
         Gets vote data.  For the Senate, we can only get yes and no
         counts, but for the House, we can get details on who voted
         what.
         For only Senate vote.
-        For House vote, refer to vote_events.py.
+        For House vote, refer to scrape_votes.
         """
         # Check if there is vote at all
         has_vote = action_row.xpath(
@@ -753,7 +866,7 @@ class MNBillScraper(Scraper, LXMLMixin):
                         f"No vote url in the page. trying to use the previous vote url: {vote_url}"
                     )
                     if not vote_url:
-                        return [None] * 2
+                        return None
                 else:
                     vote_url = vote_element.xpath(".//a[@href]/@href")[0]
 
@@ -781,8 +894,7 @@ class MNBillScraper(Scraper, LXMLMixin):
                 vote.set_count("yes", yeas)
                 vote.set_count("no", nays)
 
-                pdf_response = self.get(pdf_url)
-                doc = fitz.open("pdf", BytesIO(pdf_response.content))
+                doc = fitz.open("pdf", BytesIO(self.get_journal_pdf(pdf_url)))
 
                 first_page = max(0, page_number - 2)
                 last_page = min(page_number, doc.page_count - 1)
@@ -855,6 +967,120 @@ class MNBillScraper(Scraper, LXMLMixin):
                 return vote
 
         return None
+
+    # House roll calls come from house.mn.gov and are yielded alongside the
+    # Senate votes above, so one import carries both chambers: the vote
+    # importer deletes a bill's stored votes that the current import doesn't
+    # carry, so importing each chamber separately wipes the other's.
+    def house_vote_bills(self, session):
+        """Map each bill with House roll calls ("HF 3") to its URL form ("HF0003")."""
+        session_internal_id = HOUSE_VOTE_SESSION_KEYS.get(session)
+        if not session_internal_id:
+            self.warning("no session internal ID recorded for %s", session)
+            return {}
+        votes_summary_endpoint = "https://www.house.mn.gov/Votes/GetVoteSummary"
+        votes = self.post(
+            votes_summary_endpoint,
+            {
+                "SessionKey": session_internal_id,
+                "sortOption": "BillNumber",
+            },
+        ).json()
+        # JSON has a Date property that looks like '/Date(-62135575200000)/' - useful?
+        bills = {}
+        for vote in votes:
+            bill_id_with_leading = vote["Number"]
+            bill_id_match = bill_link_number_re.search(bill_id_with_leading)
+            bill_id = f"{bill_id_match.group(1)} {bill_id_match.group(2)}"
+            bills[bill_id] = bill_id_with_leading
+        return bills
+
+    def scrape_votes(self, session, bill_id, bill_id_for_url):
+        # URL looks like https://www.house.mn.gov/Votes/Details?SessionKey=302&BillNumber=HF0003
+        link_url = f"https://www.house.mn.gov/Votes/Details?SessionKey={HOUSE_VOTE_SESSION_KEYS.get(session)}&BillNumber={bill_id_for_url}"
+        html = self.get(link_url).text
+        doc = lxml.html.fromstring(html)
+        for vote_container in doc.xpath('//div[contains(@class, "collapsible-panel")]'):
+            # Parse Vote Event metadata
+            header_table_cells = vote_container.xpath(
+                './/div[contains(@class, "panel-header")]//tbody//td'
+            )
+            motion_text_line_breaks = header_table_cells[1].xpath("./br")
+            motion_text = motion_text_line_breaks[-1].tail
+            yes_votes = int(header_table_cells[3].text_content())
+            no_votes = int(header_table_cells[4].text_content())
+
+            is_amendment = False
+            amendment_br_elems = header_table_cells[2].xpath("./br")
+            if len(amendment_br_elems) > 0:
+                if amendment_br_elems[0].tail and amendment_br_elems[0].tail.strip():
+                    is_amendment = True
+
+            if is_amendment:
+                motion_classification = "amendment"
+            else:
+                motion_classification = "passage"
+
+            date_text = f"{header_table_cells[6].text_content()}"
+            date = datetime.datetime.strptime(date_text, "%m/%d/%Y").date()
+
+            if bill_id[0] == "H":
+                bill_chamber = "lower"
+            elif bill_id[0] == "S":
+                bill_chamber = "upper"
+            else:
+                raise Exception(f"Unexpected bill ID to parse chamber: {bill_id}")
+
+            journal_page_number = header_table_cells[5].xpath("./a")[0].text_content()
+            # TODO add source journal URL
+            # You can make a POST request to https://www.house.mn.gov/Votes/GetPage
+            # to get redirected to the source journal page (HTML) for this vote
+            # with values like {PageNumber: "643", SessionKey: 302}
+
+            # several amendment votes can share a date, motion text and even a
+            # journal page, so the amendment number (e.g. H0025A5) tells them apart
+            amendment_number = (header_table_cells[2].text or "").strip()
+            identifier = f"Journal page {journal_page_number}"
+            if amendment_number:
+                identifier += f", {amendment_number}"
+
+            vote = Vote(
+                identifier=identifier,
+                chamber="lower",
+                start_date=date,
+                motion_text=motion_text,
+                result="pass" if yes_votes > no_votes else "fail",
+                classification=motion_classification,
+                legislative_session=session,
+                bill=bill_id,
+                bill_chamber=bill_chamber,
+            )
+            vote.set_count("yes", yes_votes)
+            vote.set_count("no", no_votes)
+            vote.add_source(link_url)
+            vote.dedupe_key = (
+                f"{session}-{bill_id}-{date_text}-{motion_text}-{journal_page_number}"
+            )
+            if amendment_number:
+                vote.dedupe_key += f"-{amendment_number}"
+
+            # parse individual votes
+            # first table is the YES and second table is the NO
+            # plenty of "spacer" TDs in here that are just whitespace for no good reason
+            content_vote_tables = vote_container.xpath(
+                ".//div[contains(@class, 'panel-content')]//table"
+            )
+            for i, vote_table in enumerate(content_vote_tables):
+                content_vote_cells = vote_table.xpath(".//td")
+                for content_vote_cell in content_vote_cells:
+                    voter = content_vote_cell.text_content()
+                    if voter.strip():
+                        if i == 0:
+                            vote.yes(voter)
+                        else:
+                            vote.no(voter)
+
+            yield vote
 
     def make_bill_id(self, bill):
         """

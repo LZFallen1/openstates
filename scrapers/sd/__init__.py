@@ -181,15 +181,30 @@ class SouthDakota(State):
             "name": "2025 Regular Session",
             "start_date": "2025-01-14",
             "end_date": "2025-03-31",
-            "active": True,
+            "active": False,
         },
-        # TODO: CHECK ON 2025-09-03
         {
             "_scraped_name": "2025s",
             "identifier": "2025s",
             "name": "2025 First Special Session",
             "start_date": "2025-09-03",
             "end_date": "2025-09-10",  # Estimated
+            "active": False,
+        },
+        {
+            "_scraped_name": "2026",
+            "identifier": "2026",
+            "name": "2026 Regular Session",
+            "start_date": "2026-01-14",
+            "end_date": "2026-03-31",
+            "active": True,
+        },
+        {
+            "_scraped_name": "2027",
+            "identifier": "2027",
+            "name": "2027 Regular Session",
+            "start_date": "2027-01-12",
+            "end_date": "2027-03-31",
             "active": False,
         },
     ]

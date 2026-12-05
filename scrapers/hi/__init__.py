@@ -1,5 +1,5 @@
 import lxml.html
-import requests
+import scrapelib
 from openstates.scrape import State
 from .events import HIEventScraper
 from .bills import HIBillScraper
@@ -114,7 +114,25 @@ class Hawaii(State):
             "name": "2025 Regular Session",
             "start_date": "2025-01-17",
             "end_date": "2025-05-02",
+            "active": False,
+        },
+        {
+            "_scraped_name": "2026",
+            "identifier": "2026",
+            "name": "2026 Regular Session",
+            "start_date": "2026-01-21",
+            "end_date": "2026-05-08",
             "active": True,
+            # appointments the roster page shows without an "Appointed" date
+            "extras": {"appointed": {"Ratcliffe": "2026-04-14"}},
+        },
+        {
+            "_scraped_name": "2027",
+            "identifier": "2027",
+            "name": "2027 Regular Session",
+            "start_date": "2027-01-20",
+            "end_date": "2027-05-07",
+            "active": False,
         },
     ]
     ignored_scraped_sessions = [
@@ -134,9 +152,13 @@ class Hawaii(State):
     ]
 
     def get_session_list(self):
-        response = requests.get(
-            "https://data.capitol.hawaii.gov/session/archives/main.aspx", verify=False
-        ).content
+        response = (
+            scrapelib.Scraper(retry_attempts=3)
+            .get(
+                "https://data.capitol.hawaii.gov/session/archives/main.aspx", timeout=60
+            )
+            .content
+        )
         page = lxml.html.fromstring(response)
         # page doesn't include current session, we need to add it
         sessions = page.xpath("//*[@name='ctl00$MainContent$yearList']/option/text()")

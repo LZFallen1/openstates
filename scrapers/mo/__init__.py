@@ -2,13 +2,10 @@ from openstates.scrape import State
 from .bills import MOBillScraper
 from .events import MOEventScraper
 
-# from .votes import MOVoteScraper
-
 
 class Missouri(State):
     scrapers = {
         "bills": MOBillScraper,
-        # 'votes': MOVoteScraper,
         "events": MOEventScraper,
     }
     legislative_sessions = [
@@ -122,6 +119,34 @@ class Missouri(State):
             "start_date": "2025-06-02",
             # TODO: real end date when session is over
             "end_date": "2025-06-13",
+            "active": False,
+        },
+        {
+            "_scraped_name": "2025 2nd Extraordinary Session",
+            "classification": "primary",
+            "identifier": "2025S2",
+            "name": "2025 2nd Extraordinary Session",
+            "start_date": "2025-09-03",
+            # TODO: real end date when session is over
+            "end_date": "2025-09-13",
+            "active": False,
+        },
+        {
+            "_scraped_name": "2026 Regular Session",
+            "classification": "primary",
+            "identifier": "2026",
+            "name": "2026 Regular Session",
+            "start_date": "2026-01-07",
+            "end_date": "2026-05-15",
+            "active": False,
+        },
+        {
+            "_scraped_name": "2027 Regular Session",
+            "classification": "primary",
+            "identifier": "2027",
+            "name": "2027 Regular Session",
+            "start_date": "2027-01-06",
+            "end_date": "2027-05-14",
             "active": True,
         },
     ]

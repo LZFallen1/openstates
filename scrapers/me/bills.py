@@ -10,25 +10,26 @@ import lxml.html
 import scrapelib
 
 from openstates.scrape import Scraper, Bill, VoteEvent
+from utils import SSLRetryMixin
 
 from .actions import Categorizer
 
 BLACKLISTED_BILL_IDS = {"128": ("SP 601", "SP 602"), "129": (), "130": ()}
 
 
-class MEBillScraper(Scraper):
+class MEBillScraper(SSLRetryMixin, Scraper):
     categorizer = Categorizer()
     _tz = pytz.timezone("US/Eastern")
 
-    def scrape(self, chamber=None, session=None):
+    def scrape(self, chamber=None, session=None, first_item=1):
+        first_item = int(first_item)  # parse string arg from CLI to int
         chambers = [chamber] if chamber is not None else ["upper", "lower"]
 
         for chamber in chambers:
-            yield from self.scrape_chamber(chamber, session)
+            yield from self.scrape_chamber(chamber, session, first_item)
 
-    def scrape_chamber(self, chamber, session):
-        # Create a Bill for each Paper of the chamber's session
-        request_session = requests.Session()
+    def _start_search(self, request_session, chamber, session, **filters):
+        # the result pages belong to this search, held server side on the session
         search_url = "https://legislature.maine.gov/LawMakerWeb/doadvancedsearch.asp"
         session_number = str(int(session) - 116)
         paper_type = "HP" if chamber == "lower" else "SP"
@@ -45,14 +46,59 @@ class MEBillScraper(Scraper):
             "ActionChamber": "None",
             "GovernorAction": "None",
             "FinalLawType": "None",
+            **filters,
         }
-        r = request_session.post(url=search_url, data=form_data)
+        r = request_session.post(url=search_url, data=form_data, timeout=self.timeout)
         r.raise_for_status()
 
+    def scrape_chamber(self, chamber, session, first_item=1):
+        # Create a Bill for each Paper of the chamber's session
+        request_session = requests.Session()
+        self._start_search(request_session, chamber, session)
+
         self.seen = set()
+        self.rollcall_papers = self._papers_with_rollcalls(chamber, session)
         yield from self._recursively_process_bills(
-            request_session=request_session, chamber=chamber, session=session
+            request_session=request_session,
+            chamber=chamber,
+            session=session,
+            first_item=first_item,
         )
+
+    def _papers_with_rollcalls(self, chamber, session):
+        # most papers have no roll calls, and the docket doesn't name every one,
+        # so ask the search which papers have them; None means fetch them all
+        url = "https://legislature.maine.gov/LawMakerWeb/searchresults.asp"
+        ids = set()
+        for rollcall_chamber in ("H", "S"):
+            request_session = requests.Session()
+            self._start_search(
+                request_session,
+                chamber,
+                session,
+                RollcallChamber=rollcall_chamber,
+                RollcallFromDate="01/01/1990",
+                RollcallToDate="12/31/2100",
+            )
+            found, total, start = 0, None, 1
+            while True:
+                r = request_session.get(
+                    url, params={"StartWith": start}, timeout=self.timeout
+                )
+                r.raise_for_status()
+                doc = lxml.html.fromstring(r.text)
+                links = doc.xpath("//tr/td/b/a/@href")
+                if not links:
+                    break
+                total = re.search(r"\(of (\d+)\)", doc.text_content())
+                ids.update(link.split("ID=")[1] for link in links)
+                found += len(links)
+                start += 25
+            # result pages now and then come back empty, so trust only a full count
+            if not total or found != int(total.group(1)):
+                self.info(f"{rollcall_chamber} roll call search incomplete")
+                return None
+        return ids
 
     def _recursively_process_bills(
         self, request_session, chamber, session, first_item=1
@@ -62,15 +108,33 @@ class MEBillScraper(Scraper):
         Bill object for every Paper from the given chamber
         """
 
+        self.logger.info(
+            f"Searching bills in {chamber} starting with item {first_item}"
+        )
         url = "https://legislature.maine.gov/LawMakerWeb/searchresults.asp"
-        r = request_session.get(url, params={"StartWith": first_item})
-        r.raise_for_status()
-
-        bills = lxml.html.fromstring(r.text).xpath("//tr/td/b/a")
+        # a page of results occasionally comes back empty, or the connection
+        # drops, part way through a chamber: both end the scrape where it stands,
+        # so re-run the search and ask once more before believing either
+        bills = []
+        for attempt in range(2):
+            if attempt:
+                self._start_search(request_session, chamber, session)
+            try:
+                r = request_session.get(
+                    url, params={"StartWith": first_item}, timeout=self.timeout
+                )
+                r.raise_for_status()
+            except requests.exceptions.RequestException as e:
+                self.warning(f"search results at item {first_item} failed: {e}")
+                continue
+            bills = lxml.html.fromstring(r.text).xpath("//tr/td/b/a")
+            if bills:
+                break
         if bills:
             for bill in bills:
                 bill_id_slug = bill.xpath("./@href")[0]
                 if bill_id_slug == "summary.asp?ID=280068396":
+                    self.logger.info("Skipping bill_id_slug ID=280068396")
                     continue
                 bill_url = "https://legislature.maine.gov/LawMakerWeb/{}".format(
                     bill_id_slug
@@ -82,6 +146,7 @@ class MEBillScraper(Scraper):
                     session in BLACKLISTED_BILL_IDS
                     and bill_id in BLACKLISTED_BILL_IDS[session]
                 ):
+                    self.logger.info(f"Skipping blacklisted bill ID {bill_id}")
                     continue
 
                 # avoid duplicates
@@ -108,8 +173,10 @@ class MEBillScraper(Scraper):
                 session=session,
                 first_item=first_item + PAGE_SIZE,
             )
+        else:
+            self.logger.info(f"Found no bills at search StartWith {first_item}")
 
-    def scrape_bill(self, bill, chamber):
+    def scrape_bill(self, bill: Bill, chamber):
         url = bill.sources[0]["url"]
         html = self.get(url).text
         page = lxml.html.fromstring(html)
@@ -150,7 +217,7 @@ class MEBillScraper(Scraper):
         sponsors_page.make_links_absolute(sponsors_url)
 
         tr_text = sponsors_page.xpath("./body/table/td/table/tr/td//text()")
-        rgx = r"^\s*(Speaker|President|Senator|Representative) ([\w\s]+?)( of .+)\s*$"
+        rgx = r"^\s*(Speaker|President|Senator|Representative) (.+?)( of .+)\s*$"
 
         for text in tr_text:
             if "the Majority" in text:
@@ -175,12 +242,17 @@ class MEBillScraper(Scraper):
                 chamber_title, name = [
                     x.strip() for x in re.search(rgx, text).groups()[:2]
                 ]
-                if chamber_title in ["President", "Speaker"]:
-                    spon_chamber = chamber
-                else:
-                    spon_chamber = {"Senator": "upper", "Representative": "lower"}[
-                        chamber_title
-                    ]
+                # "Speaker" always means Speaker of the House (lower), and
+                # "President" always means President of the Senate (upper) -
+                # regardless of which chamber this bill started in. So a
+                # Senate bill can list the House Speaker as a cosponsor,
+                # and vice versa.
+                spon_chamber = {
+                    "Speaker": "lower",
+                    "President": "upper",
+                    "Senator": "upper",
+                    "Representative": "lower",
+                }[chamber_title]
                 bill.add_sponsorship(
                     name=name.strip(),
                     chamber=spon_chamber,
@@ -238,9 +310,11 @@ class MEBillScraper(Scraper):
                     classification=["became-law"],
                 )
 
-        xpath = "//a[contains(@href, 'rollcalls.asp')]"
-        votes_link = page.xpath(xpath)[0]
-        yield from self.scrape_votes(bill, votes_link.attrib["href"])
+        paper_id = url.split("ID=")[1]
+        if self.rollcall_papers is None or paper_id in self.rollcall_papers:
+            xpath = "//a[contains(@href, 'rollcalls.asp')]"
+            votes_link = page.xpath(xpath)[0]
+            yield from self.scrape_votes(bill, votes_link.attrib["href"])
 
         spon_link = page.xpath("//a[contains(@href, 'subjects.asp')]")[0]
         spon_url = spon_link.get("href")
@@ -257,7 +331,9 @@ class MEBillScraper(Scraper):
         ver_url = ver_link.get("href")
 
         try:
-            ver_html = self.get(ver_url, retry_on_404=True).text
+            ver_html = self.get(
+                ver_url.replace("http://www.", "https://www.", 1), retry_on_404=True
+            ).text
         except (socket.timeout, requests.exceptions.HTTPError):
             pass
         else:
@@ -270,94 +346,50 @@ class MEBillScraper(Scraper):
                     and contains(.,"Cannot find requested paper")])'
                 )
 
+                previous_title = ""
                 if not is_bill_text_missing:
                     vdoc.make_links_absolute(ver_url)
-
-                    # various versions: billtexts, billdocs, billpdfs
-                    v_links = []
-
-                    for v in range(
-                        0, len(vdoc.xpath('//span[@class="story_heading"]')) - 1
-                    ):
-                        version_title = vdoc.xpath('//span[@class="story_heading"]')[
-                            v
-                        ].text
-                        version_pdf = vdoc.xpath(
-                            "//span[@class='story_heading']/following::a[contains(@href, 'getPDF')]/@href"
+                    for row in vdoc.cssselect("span.tlnk-bill, span.tlnk-fiscal"):
+                        title = " ".join(
+                            row.xpath(
+                                ".//span[@class='story_header' or @class='story_subhead' or @class='inlineHeading']/text()"
+                            )
+                        ).strip()
+                        title = (
+                            title.replace("Text", "")
+                            .replace("RESLV ", "")
+                            .replace("ACTPUB", "")
+                            .replace("Chapter Fiscal Note", "")
+                            .strip()
                         )
-                        version_html = vdoc.xpath(
-                            "//span[@class='story_heading']/following::a[contains(@class, 'small_html_btn')]"
-                            "[contains(@href, 'asp')]/@href"
-                        )
-                        version_rtf = vdoc.xpath(
-                            "//span[@class='story_heading']/following::a[contains(@href, 'rtf')]/@href"
-                        )
-                        version_fiscal_pdf = vdoc.xpath(
-                            "//span[@class='story_heading']/following::a[contains(@href, 'fiscalpdfs')]/@href"
-                        )
-                        version_fiscal_html = vdoc.xpath(
-                            "//span[@class='story_heading']/following::a[contains(@href, 'fiscalnotes')]/@href"
-                        )
+                        classification = ""
+                        if row.xpath("parent::span[contains(@class, 'tlnk-amdblk')]"):
+                            title = f"Amendment {title}"
+                            classification = "amendment"
 
-                        # If statement is to prevent out of range errors as some
-                        # //span[@class="story_heading"] objects don't include any urls within them
-                        if len(version_pdf) > v:
-                            # Checks to see if the pdf url has already been added.
-                            # Some versions have the exact same pdfs on the individual bill pages.
-                            if version_pdf[v] in v_links:
-                                continue
-                            else:
-                                bill.add_version_link(
-                                    version_title,
-                                    version_pdf[v],
-                                    media_type="application/pdf",
-                                )
-                                v_links.append(version_pdf[v])
-
-                        if len(version_html) > v:
-                            if version_html[v] in v_links:
-                                continue
-                            else:
-                                bill.add_version_link(
-                                    version_title,
-                                    version_html[v],
-                                    media_type="text/html",
-                                )
-                                v_links.append(version_html[v])
-
-                        if len(version_rtf) > v:
-                            if version_rtf[v] in v_links:
-                                continue
-                            else:
-                                bill.add_version_link(
-                                    version_title,
-                                    version_rtf[v],
-                                    media_type="application/rtf",
-                                )
-                                v_links.append(version_rtf[v])
-
-                        if len(version_fiscal_pdf) > v:
-                            if version_fiscal_pdf[v] in v_links:
-                                continue
-                            else:
-                                bill.add_document_link(
-                                    version_title + " - Fiscal Note PDF",
-                                    version_fiscal_pdf[v],
-                                    media_type="application/pdf",
-                                )
-                                v_links.append(version_fiscal_pdf[v])
-
-                        if len(version_fiscal_html) > v:
-                            if version_fiscal_html[v] in v_links:
-                                continue
-                            else:
-                                bill.add_document_link(
-                                    version_title + " - Fiscal Note HTML",
-                                    version_fiscal_html[v],
-                                    media_type="text/html",
-                                )
-                                v_links.append(version_fiscal_html[v])
-
+                        if row.xpath(".//a[contains(@href, 'getPDF')]"):
+                            pdf_url = row.xpath(
+                                ".//a[contains(@href, 'getPDF')]/@href"
+                            )[0]
+                            bill.add_version_link(
+                                title,
+                                pdf_url,
+                                classification=classification,
+                                media_type="application/pdf",
+                                on_duplicate="ignore",
+                            )
+                        if row.xpath(".//a[contains(@href, '/fiscalpdfs/')]"):
+                            pdf_url = row.xpath(
+                                ".//a[contains(@href, 'fiscalpdfs')]/@href"
+                            )[0]
+                            bill.add_document_link(
+                                f"{previous_title} - Fiscal Note",
+                                pdf_url,
+                                classification="fiscal-note",
+                                media_type="application/pdf",
+                                on_duplicate="ignore",
+                            )
+                        previous_title = title
                     # committee actions are also on this page
                     for row in vdoc.xpath('//table[@name="CDtab"]/tr')[2:]:
                         action_date = row.xpath("td[1]/text()")[0].strip()
@@ -384,12 +416,19 @@ class MEBillScraper(Scraper):
         page.make_links_absolute(url)
 
         path = "//div/a[contains(@href, 'rollcall.asp')]"
+        seen_urls = set()
         for link in page.xpath(path):
             # skip blank motions, nothing we can do with these
             # seen on /LawMakerWeb/rollcalls.asp?ID=280039835
             if link.text:
                 motion = link.text.strip()
                 url = link.attrib["href"]
+
+                # some roll calls are listed twice on the same page
+                # seen on /LawMakerWeb/rollcalls.asp?ID=280097788
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
 
                 yield from self.scrape_vote(bill, motion, url)
 
@@ -426,7 +465,10 @@ class MEBillScraper(Scraper):
         outcome_cell = page.xpath("//td[text()='Outcome:']")[0]
         outcome = outcome_cell.xpath("string(following-sibling::td)")
 
+        # same-day roll calls can share motion and roll, so keep the RC number
+        serial = re.search(r"serialnumber=(\d+)", url).group(1)
         vote = VoteEvent(
+            identifier=f"{'S' if chamber == 'upper' else 'H'}-RC {serial}",
             chamber=chamber,
             start_date=date.strftime("%Y-%m-%d"),
             motion_text=motion,

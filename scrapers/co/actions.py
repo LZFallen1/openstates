@@ -62,14 +62,16 @@ rules = (
     Rule("Governor Action - Vetoed", "executive-veto"),
     Rule(r"^Introduced", "introduction"),
     Rule(r"Assigned to (?P<committees>.+)"),
-    Rule("(?i)refer (un)?amended to (?P<committees>.+)", ["referral-committee"]),
-    Rule(r"(?i)\S+ Committee on (?P<committees>.+?) Refer (un)amended"),
+    Rule("refer (un)?amended to (?P<committees>.+)", ["referral-committee"]),
+    Rule(r"\S+ Committee on (?P<committees>.+?) Refer (un)amended"),
     Rule("Assigned to (<?P<committees>.+?)", "referral-committee"),
     Rule("Second Reading Passed", ["reading-2"]),
     Rule("Third Reading Passed", ["reading-3", "passage"]),
     Rule("to Senate Committee of the Whole", "committee-passage", actor="upper"),
     Rule("to House Committee of the Whole", "committee-passage", actor="lower"),
     Rule("Governor Vetoed", "executive-veto", actor="executive"),
+    Rule("Signed by the Speaker of the House", "passage", actor="lower"),
+    Rule("Signed by the President of the Senate", "passage", actor="upper"),
 )
 
 committees_rgx = "(%s)" % "|".join(sorted(committees, key=len, reverse=True))

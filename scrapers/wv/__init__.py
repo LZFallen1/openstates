@@ -271,11 +271,23 @@ class WestVirginia(State):
             "name": "2025 Regular Session",
             "start_date": "2025-02-12",
             "end_date": "2025-04-12",
+            "active": False,
+            "extras": {"senate_president": "SMITH"},
+        },
+        {
+            "_scraped_name": "2026",
+            "classification": "primary",
+            "identifier": "2026",
+            "name": "2026 Regular Session",
+            "start_date": "2026-01-14",
+            "end_date": "2026-03-14",
             "active": True,
+            "extras": {"senate_president": "SMITH"},
         },
     ]
     ignored_scraped_sessions = [
         "2029",
+        "2027",
         *(str(each) for each in range(1930, 2011)),
     ]
 

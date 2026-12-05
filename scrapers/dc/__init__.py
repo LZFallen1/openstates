@@ -1,5 +1,5 @@
 import os
-import requests
+import scrapelib
 from openstates.scrape import State
 from .bills import DCBillScraper
 from .events import DCEventScraper
@@ -67,8 +67,16 @@ class DistrictOfColumbia(State):
             "identifier": "26",
             "name": "26th Council Period (2025-2026)",
             "start_date": "2025-01-02",
-            "end_date": "2025-12-31",
+            "end_date": "2026-12-31",
             "active": True,
+        },
+        {
+            "_scraped_name": "27",
+            "identifier": "27",
+            "name": "27th Council Period (2027-2028)",
+            "start_date": "2027-01-02",
+            "end_date": "2028-12-31",
+            "active": False,
         },
     ]
     ignored_scraped_sessions = [
@@ -93,12 +101,11 @@ class DistrictOfColumbia(State):
             "Accept": "application/json",
             "User-Agent": useragent,
         }
-        resp = requests.get(
+        resp = scrapelib.Scraper().get(
             "https://lims.dccouncil.gov/api/v2/PublicData/CouncilPeriods",
             headers=headers,
-            verify=False,
+            timeout=60,
         )
-        resp.raise_for_status()
         sessions = []
         for session in resp.json():
             sessions.append(str(session["councilPeriodId"]))

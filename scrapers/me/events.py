@@ -55,13 +55,18 @@ class MEEventScraper(Scraper, LXMLMixin):
         if len(page) == 0:
             raise EmptyScrape
         events = set()
+
+        skipped = 0
+
         for row in page:
             if row["Cancelled"] is True or row["Postponed"] is True:
+                skipped += 1
                 continue
             if row["EventType"] == "OTH":
                 # EventType OTH seems to always indicate a 3rd party "community" event
                 # like an advocacy group gathering supporters
                 # so we skip these
+                skipped += 1
                 continue
             if (row["EventType"] == "HS" and row["Host"] == "House") or (
                 row["EventType"] == "SS" and row["Host"] == "Senate"
@@ -69,6 +74,7 @@ class MEEventScraper(Scraper, LXMLMixin):
                 # EventType HS/SS seems to always indicate legislative session coming to order
                 # added check for Host=House/Senate to double check
                 # skip these
+                skipped += 1
                 continue
 
             start_date = self._TZ.localize(dateutil.parser.parse(row["FromDateTime"]))
@@ -130,7 +136,6 @@ class MEEventScraper(Scraper, LXMLMixin):
                 event.add_source("https://legislature.maine.gov/Calendar/#Weekly")
 
             if row["AudioEvent"] is True or row["VideoEvent"] is True:
-
                 stream_type = "Video" if row["VideoEvent"] is True else "Audio"
 
                 room = re.search(r"Room (\d+)|$", row["Location"]).group(1)
@@ -160,6 +165,9 @@ class MEEventScraper(Scraper, LXMLMixin):
                 },
             )
             yield event
+
+        if skipped == len(page):
+            raise EmptyScrape
 
     def scrape_testimony_documents(self, bill, event, session):
         # testimony query looks gnary but breaks down to:

@@ -370,7 +370,16 @@ class NorthCarolina(State):
             "identifier": "2025",
             "name": "2025-2026 Session",
             "start_date": "2025-01-11",
-            "end_date": "2025-07-01",
+            "end_date": "2026-07-01",
+            "active": True,
+        },
+        {
+            "_scraped_name": "2026 First Extra Session",
+            "classification": "special",
+            "identifier": "2025E1",
+            "name": "2026 Extra Session 1",
+            "start_date": "2026-10-07",
+            "end_date": "2026-10-08",
             "active": True,
         },
     ]

@@ -1,5 +1,6 @@
 import datetime as dt
 import lxml
+import os
 import re
 
 from openstates.scrape import Scraper, Event
@@ -22,28 +23,30 @@ chamber_names = {
 bill_re = re.compile(r"(\w+?)\s*0*(\d+)")
 
 # Used to remove prefixes from committee name
-ctty_name_re = re.compile(
-    r"(hearing notice for )?(senate )?(house )?(.*)", flags=re.IGNORECASE
-)
+committee_name_re = re.compile(r"(.*) Hearing Details", flags=re.IGNORECASE)
 
 
 class IlEventScraper(Scraper):
     localize = pytz.timezone("America/Chicago").localize
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.user_agent = os.getenv("USER_AGENT", "openstates")
+
     def scrape_page(self, url, chamber):
-        html = self.get(url).text
+        html = self.get(url, verify=False).text
         doc = lxml.html.fromstring(html)
         doc.make_links_absolute(url)
 
-        ctty_name = doc.xpath('//*[@id="main-content"]/section[2]//h2')[
-            0
-        ].text_content()
+        ctty_name = doc.xpath(
+            '//*[@id="main-content"]/div[@id="copyable-content"]//h2'
+        )[0].text_content()
 
         # Remove prefixes from the name like "Hearing notice for"
-        ctty_name = ctty_name_re.match(ctty_name).group(4)
+        ctty_name = committee_name_re.match(ctty_name).group(1)
 
         tables = doc.xpath(
-            '//div[contains(@class, "card")][.//h4[contains(., "Hearing Details")]]//table'
+            '//div[contains(@class, "card")][.//h2[contains(., "Hearing Details")]]//table'
         )
         if not tables:
             self.warning(f"Empty hearing data for {url}")
@@ -111,7 +114,7 @@ class IlEventScraper(Scraper):
                 url = urls[chamber]
             except KeyError:
                 return  # Not for us.
-            html = self.get(url).text
+            html = self.get(url, verify=False).text
             doc = lxml.html.fromstring(html)
             doc.make_links_absolute(url)
 
@@ -123,11 +126,9 @@ class IlEventScraper(Scraper):
             tables = doc.xpath('//*[@id="pane-Month"]//table//tr')
             events = set()
             for table in tables:
-                meetings = table.xpath(".//button")
+                meetings = table.xpath(".//a[contains(@class, 'btn')]")
                 for meeting in meetings:
-                    meeting_url = BASE_URL + meeting.attrib["onclick"].replace(
-                        "location.href=", ""
-                    ).strip("'. ")
+                    meeting_url = meeting.attrib["href"]
                     event, name = self.scrape_page(meeting_url, chamber_names[chamber])
                     if event and name:
                         if name in events:

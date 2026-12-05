@@ -103,7 +103,7 @@ class Pennsylvania(State):
             "identifier": "2025-2026",
             "name": "2025-2026 Regular Session",
             "start_date": "2025-01-07",
-            "end_date": "2025-11-30",
+            "end_date": "2026-11-30",
             "active": True,
             "extras": {"session_year": "2025"},
         },
@@ -254,5 +254,6 @@ class Pennsylvania(State):
                 "https://www.palegis.us/legislation/bills",
                 '//select[@id="sessionSelect"]/option/text()',
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.81 Safari/537.36",
+                verify=False,
             )
         ]

@@ -25,8 +25,6 @@ def get_bill_ids(text):
 
 
 class MNEventScraper(Scraper, LXMLMixin):
-    # bad SSL as of August 2017
-    verify = False
     _tz = pytz.timezone("US/Central")
 
     def scrape(self):
@@ -37,10 +35,12 @@ class MNEventScraper(Scraper, LXMLMixin):
         yield from self.scrape_upper()
 
     def scrape_lower(self):
-        url = "https://www.house.leg.state.mn.us/Schedules/All"
+        url = "https://www.house.mn.gov/Schedules/All"
         page = self.lxmlize(url)
 
-        for row in page.xpath('//div[contains(@class,"my-2 d-print-block")]'):
+        for row in page.xpath(
+            '//div[contains(@class,"my-2") and contains(@class, "d-print-block")]'
+        ):
             # skip floor sessions and unlinked events
             if not row.xpath(
                 'div[contains(@class,"card-header")]/h3/a[contains(@class,"text-white")]/b'
@@ -117,7 +117,7 @@ class MNEventScraper(Scraper, LXMLMixin):
                 # if they don't provide a name just use the filename
                 if doc_name == "":
                     parsed_url = urlparse(doc_url)
-                    doc_name = os.path.basename(parsed_url)
+                    doc_name = os.path.basename(parsed_url.path)
 
                 # sometimes broken links to .msg files (emails?) are attached,
                 # they always 404.

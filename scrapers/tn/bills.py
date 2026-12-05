@@ -8,20 +8,24 @@ from .actions import categorize_action
 
 def actions_from_table(bill, actions_table):
     """"""
-    action_rows = actions_table.xpath("tr")
+    action_rows = actions_table.cssselect("tr")
 
-    # first row will say "Actions Taken on S|H(B|R|CR)..."
-    if "Actions For S" in action_rows[0].text_content():
-        chamber = "upper"
-    else:
-        chamber = "lower"
-
+    # skip the header row, e.g. "SB0001 Date"
     for ar in action_rows[1:]:
         tds = ar.xpath("td")
+        # each row's class says which chamber took the action; rows with no
+        # class are governor and chapter actions ("Signed by Governor.",
+        # "Comp. became Pub. Ch. 123", "Effective date(s) 7/1/2025"), which
+        # don't belong to either chamber
+        chamber = {"house": "lower", "senate": "upper"}.get(
+            ar.get("class"), "legislature"
+        )
+
         action_taken = tds[0].text
+
         # sometimes there's an empty action ex:
         # https://wapp.capitol.tn.gov/apps/BillInfo/Default.aspx?BillNumber=HB0243&GA=113
-        if action_taken.strip() == "":
+        if action_taken is None or action_taken.strip() == "":
             continue
         strptime = datetime.datetime.strptime
         action_date = strptime(tds[1].text.strip(), "%m/%d/%Y").date()
@@ -66,7 +70,7 @@ PREFIXES = {p for prefixes in CHAMBER_TO_PREFIXES.values() for p in prefixes}
 
 # Bill listing is something like "BillIndex.aspx?StartNum=HB0001&EndNum=HB0100"
 # This is meant to always return only one result, the prefix for this bill listing
-BILL_LISTING_PREFIX_RE = re.compile(r"StartNum=([A-Z]{2,3})")
+BILL_LISTING_PREFIX_RE = re.compile(r"startNum=([A-Z]{2,3})")
 
 
 def listing_matches_chamber(listing, chamber):
@@ -93,44 +97,43 @@ def listing_matches_chamber(listing, chamber):
 
 class TNBillScraper(Scraper):
     def scrape(self, session=None, chamber=None):
-        self._seen_votes = set()
         chambers = [chamber] if chamber else ["upper", "lower"]
-        for chamber in chambers:
-            yield from self.scrape_chamber(chamber, session)
 
-    def scrape_chamber(self, chamber, session):
+        # If you need to test an individual bill:
+        # yield from self.scrape_bill(session, "https://wapp.capitol.tn.gov/apps/BillInfo/Default?BillNumber=SB2624&ga=114")
+        # return
         session_details = self.jurisdiction.sessions_by_id[session]
-
-        # The index page gives us links to the paginated bill pages
-        index_page = f"http://wapp.capitol.tn.gov/apps/indexes/?year={session}"
         if session_details["classification"] == "special":
-            xpath = '//a[contains(text(), "{}")]'.format(
-                session_details["_scraped_name"]
-            )
+            yield from self.scrape_special(session)
         else:
-            xpath = '//td[contains(@class,"webindex")]/a'
+            index_page = (
+                f"https://wapp.capitol.tn.gov/apps/indexes/BillsByIndex/?ga={session}"
+            )
+            index_list_page = lxml.html.fromstring(self.get(index_page).text)
+            index_list_page.make_links_absolute(index_page)
+            for chamber in chambers:
+                yield from self.scrape_chamber(chamber, session, index_list_page)
 
-        index_list_page = self.get(index_page).text
+    def scrape_special(self, session):
+        index_page = f"https://wapp.capitol.tn.gov/apps/Indexes/SpecialSessionBillIndex?ga={session[0:3]}&specsessNum={session[4]}"
+        page = self.get(index_page, verify=False).content
+        page = lxml.html.fromstring(page)
 
-        index_list_page = lxml.html.fromstring(index_list_page)
-        index_list_page.make_links_absolute(index_page)
+        for bill_link in page.xpath("//a[contains(@href, '/BillInfo/Default')]"):
+            yield from self.scrape_bill(session, bill_link.xpath("@href")[0])
+
+    def scrape_chamber(self, chamber, session, index_list_page):
+        print(f"SCRAPE CHAMBER {chamber} {session}")
+        # The index page gives us links to the paginated bill pages
+        xpath = '//td[contains(@class,"webindex")]/a'
 
         for bill_listing in index_list_page.xpath(xpath):
-
             bill_listing = bill_listing.attrib["href"]
-
-            is_special = session_details["classification"] == "special"
-
-            if is_special and chamber == "lower":
-                self.logger.info(
-                    "special sessions do not support scraping by chamber, ignoring lower scrape"
-                )
-                return
 
             # This check was failing for the latest specials as they are just links to full
             # list of special legislation pages. The links themselves do not follow the prefix
             # pattern.
-            if not is_special and not listing_matches_chamber(bill_listing, chamber):
+            if not listing_matches_chamber(bill_listing, chamber):
                 self.logger.info(
                     "Skipping bill listing '{bill_listing}' "
                     "Does not match chamber '{chamber}'".format(
@@ -144,10 +147,7 @@ class TNBillScraper(Scraper):
             bill_list_page = lxml.html.fromstring(bill_list_page)
             bill_list_page.make_links_absolute(bill_listing)
 
-            if is_special:
-                bill_link_xpath = '//table//a[contains(@href, "BillNumber=")]/@href'
-            else:
-                bill_link_xpath = '//h1[text()="Legislation"]/following-sibling::div/div/div/div//a/@href'
+            bill_link_xpath = '//span[@id="content"]//a/@href'
             for bill_link in set(bill_list_page.xpath(bill_link_xpath)):
                 bill = self.scrape_bill(session, bill_link)
                 if bill:
@@ -159,11 +159,12 @@ class TNBillScraper(Scraper):
         page.make_links_absolute(bill_url)
 
         try:
-            bill_id = page.xpath('//span[@id="lblBillNumber"]/a[1]')[0].text
+            bill_id = page.cssselect("div#udpBillInfo h2 a")[1].text
         except IndexError:
             self.logger.warning("Something is wrong with bill page, skipping.")
             return
-        secondary_bill_id = page.xpath('//span[@id="lblCompNumber"]/a[1]')
+        # secondary_bill_id = page.cssselect("div#udpBillInfo h3 a")
+        secondary_bill_id = False
 
         # checking if there is a matching bill
         if secondary_bill_id:
@@ -186,8 +187,8 @@ class TNBillScraper(Scraper):
         primary_chamber = "lower" if "H" in bill_id else "upper"
         # secondary_chamber = 'upper' if primary_chamber == 'lower' else 'lower'
 
-        title = page.xpath("//span[@id='lblAbstract']")[0].text
-        if title is None:
+        title = page.cssselect("div.abstract-container")[0].text.strip()
+        if title is None or len(title) < 1:
             title = "[No title given by state]"
             subjects = []
             msg = "%s detail page was missing title info."
@@ -211,9 +212,9 @@ class TNBillScraper(Scraper):
         if secondary_bill_id:
             bill.add_identifier(secondary_bill_id)
 
-        if page.xpath('//span[@id="lblCompNumber"]/a'):
+        if page.cssselect("div#udpBillInfo h3 a"):
             companion_id = (
-                page.xpath('//span[@id="lblCompNumber"]/a')[0].text_content().strip()
+                page.cssselect("div#udpBillInfo h3 a")[0].text_content().strip()
             )
             bill.add_related_bill(
                 identifier=companion_id,
@@ -224,19 +225,22 @@ class TNBillScraper(Scraper):
         bill.add_source(bill_url)
 
         # Primary Sponsor
-        sponsor = (
-            page.xpath("//span[@id='lblBillPrimeSponsor']")[0]
-            .text_content()
-            .split("by")[-1]
-        )
-        sponsor = sponsor.replace("*", "").strip()
+        # sponsor = (
+        #     page.xpath("//span[@id='lblBillPrimeSponsor']")[0]
+        #     .text_content()
+        #     .split("by")[-1]
+        # )
+
+        # "by *Lamberth" in the first div; co-prime sponsors follow in #divCoPrimeSponsors
+        sponsor = page.cssselect("div#udpBillInfo h2 small div")[0].text_content()
+        sponsor = re.sub(r"^by\s+", "", sponsor.strip()).replace("*", "").strip()
         if sponsor:
             bill.add_sponsorship(
                 sponsor, classification="primary", entity_type="person", primary=True
             )
 
         # bill text
-        btext = page.xpath("//span[@id='lblBillNumber']/a")[0]
+        btext = page.cssselect("div#udpBillInfo h2 a")[1]
         url = btext.get("href").replace("http:", "https:")
         bill.add_version_link("Current Version", url, media_type="application/pdf")
 
@@ -244,19 +248,20 @@ class TNBillScraper(Scraper):
         summary = page.xpath('//a[contains(@href, "BillSummaryArchive")]')
         if summary:
             bill.add_document_link("Summary", summary[0].get("href"))
-        fiscal = page.xpath('//span[@id="lblFiscalNote"]//a')
+        fiscal = page.xpath('//li[@id="tabpanel-fiscal-note"]//a')
         if fiscal:
             bill.add_document_link("Fiscal Note", fiscal[0].get("href"))
         # alternate fiscal note markup
-        alt_fiscal = page.xpath('//span[@id="lblFiscalNoteLink"]//a')
-        if alt_fiscal:
-            bill.add_document_link("Fiscal Note", alt_fiscal[0].get("href"))
+        # alt_fiscal = page.xpath('//span[@id="lblFiscalNoteLink"]//a')
+        # if alt_fiscal:
+        #     bill.add_document_link("Fiscal Note", alt_fiscal[0].get("href"))
         amendments = page.xpath('//a[contains(@href, "/Amend/")]')
         for amendment in amendments:
             amd_url = amendment.get("href").replace("http:", "https:")
             bill.add_version_link(
                 "Amendment " + amendment.text,
                 amd_url,
+                classification="amendment",
                 media_type="application/pdf",
             )
         # amendment notes in image with alt text describing doc inside <a>
@@ -267,7 +272,7 @@ class TNBillScraper(Scraper):
             )
 
         # actions
-        atable = page.xpath("//table[@id='gvBillActionHistory']")[0]
+        atable = page.cssselect("table.action-table")[0]
         actions_from_table(bill, atable)
 
         # votes
@@ -277,14 +282,22 @@ class TNBillScraper(Scraper):
         yield bill
 
     def scrape_vote_events(self, bill, page, link):
-        chamber_labels = (("lower", "lblHouseVoteData"), ("upper", "lblSenateVoteData"))
+        chamber_labels = (("lower", "pnlHouseVotes"), ("upper", "pnlSenateVotes"))
+        # Motions only need to be unique within a bill (the importer matches
+        # vote events by bill, motion, date and chamber). Tracking them across
+        # the whole run made the "(n)" suffix depend on bill scrape order,
+        # which varies between runs (bill links come from a set), so the same
+        # roll call got a different motion_text from one scrape to the next.
+        seen_motions = set()
         for chamber, element_id in chamber_labels:
             raw_vote_data = page.xpath(f"//*[@id='{element_id}']")[0].text_content()
-            votes = self.scrape_votes_for_chamber(chamber, raw_vote_data, bill, link)
+            votes = self.scrape_votes_for_chamber(
+                chamber, raw_vote_data, bill, link, seen_motions
+            )
             for vote in votes:
                 yield vote
 
-    def scrape_votes_for_chamber(self, chamber, vote_data, bill, link):
+    def scrape_votes_for_chamber(self, chamber, vote_data, bill, link, seen_motions):
         raw_vote_data = re.split(r"(\w+?) by [\w ]+?\s+-", vote_data.strip())[1:]
         bill_to_motion = zip(raw_vote_data[::2], raw_vote_data[1::2])
 
@@ -294,7 +307,7 @@ class TNBillScraper(Scraper):
             bill_parts = re.match(
                 r"(?P<prefix>[A-Z]+)(?P<number>\d+)", bill_name
             ).groupdict()
-            bill_id = f'{bill_parts["prefix"]} {bill_parts["number"]}'
+            bill_id = f"{bill_parts['prefix']} {bill_parts['number']}"
             if bill_id == bill.identifier:
                 raw_vote = raw_vote.split("\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0")
                 motion = raw_vote[0]
@@ -315,9 +328,11 @@ class TNBillScraper(Scraper):
                     or "Adopted" in raw_vote[1]
                 )
                 vote_regex = re.compile(r"\d+$")
-                aye_regex = re.compile(r"^.+voting aye were: (.+) -")
-                no_regex = re.compile(r"^.+voting no were: (.+) -")
-                not_voting_regex = re.compile(r"^.+present and not voting were: (.+) -")
+                aye_regex = re.compile(r"^.+voting aye were: (.+) -", re.IGNORECASE)
+                no_regex = re.compile(r"^.+voting no were: (.+) -", re.IGNORECASE)
+                not_voting_regex = re.compile(
+                    r"^.+present and not voting were: (.+) -", re.IGNORECASE
+                )
                 yes_count = 0
                 no_count = 0
                 not_voting_count = 0
@@ -344,10 +359,10 @@ class TNBillScraper(Scraper):
 
                 motion = motion.strip()
                 motion = motion.replace("&AMP;", "&")  # un-escape ampersands
-                if motion in self._seen_votes:
+                if motion in seen_motions:
                     motion = "{} ({})".format(motion, motion_count)
                     motion_count += 1
-                self._seen_votes.add(motion)
+                seen_motions.add(motion)
 
                 vote = VoteEvent(
                     motion_text=motion,

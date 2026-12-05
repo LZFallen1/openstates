@@ -188,11 +188,29 @@ class Oklahoma(State):
             "name": "2025 Regular Session",
             "start_date": "2025-02-03",
             "end_date": "2025-05-30",
+            "active": False,
+            "extras": {"house_speaker": "Hilbert"},
+        },
+        {
+            "_scraped_name": "2026 Regular Session",
+            "identifier": "2026",
+            "name": "2026 Regular Session",
+            "start_date": "2026-02-02",
+            "end_date": "2026-05-29",
+            "active": False,
+            "extras": {"house_speaker": "Hilbert"},
+        },
+        {
+            "_scraped_name": "2027 Regular Session",
+            "identifier": "2027",
+            "name": "2027 Regular Session",
+            # TODO real dates
+            "start_date": "2027-02-01",
+            "end_date": "2027-05-28",
             "active": True,
         },
     ]
     ignored_scraped_sessions = [
-        "2026 Regular Session",
         "2021 Regular Session - Web",
         "2020 Second Special Session",
         "2020 Regular Session (web)",
@@ -234,7 +252,10 @@ class Oklahoma(State):
         sessions = url_xpath(
             "https://webapps.oklegislature.gov/WebApplication3/WebForm1.aspx",
             "//select[@name='cbxSessionId']/option/text()",
+            verify=False,
         )
         # OK Sometimes appends (Mainsys) to their session listings
-        sessions = [s.replace("(Mainsys)", "").strip() for s in sessions]
+        sessions = [
+            s.replace("(Mainsys)", "").replace("(PROD)", "").strip() for s in sessions
+        ]
         return sessions

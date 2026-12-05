@@ -11,6 +11,36 @@ from urllib import parse
 from openstates.scrape import Scraper, Bill, VoteEvent as Vote
 from .actions import Categorizer
 
+# Matches one legislator name in a vote roll line: a word, optionally
+# followed by a parenthetical disambiguator ("West (T)"), or the special
+# "Mr. Speaker" entry (which spans two words).
+NAME_RE = re.compile(r"Mr\.\s+Speaker|[A-Za-z][\w'\-]*(?:\s+\([^)]+\))?")
+
+
+def extract_names(line, limit, speaker=None):
+    """Extract up to `limit` legislator names from a vote-roll line.
+
+    Names are rendered with single spaces between them (Word's
+    mso-spacerun columns collapse to one space each once lxml pulls
+    string()), so a fixed-width split is unreliable -- tokenize on name
+    shape instead. Stopping at `limit` (the declared count for this vote
+    type, read from the same block) keeps trailing free text -- e.g. a
+    "STRIKE THE TITLE - ADOPTED" outcome line that sometimes follows a
+    zero-count section before the "*****" separator -- from being
+    mistaken for votes.
+    """
+    names = []
+    for match in NAME_RE.finditer(line.replace("\n", " ")):
+        if len(names) >= limit:
+            break
+        name = match.group(0).strip()
+        if not name or "HOUSE" in name or "SENATE" in name:
+            continue
+        if speaker and name.startswith("Mr."):
+            name = speaker
+        names.append(name)
+    return names
+
 
 class OKBillScraper(Scraper):
     bill_types = ["B", "JR", "CR", "R"]
@@ -44,9 +74,21 @@ class OKBillScraper(Scraper):
         "2024S3": "243X",
         "2024S4": "244X",
         "2025": "2500",
+        "2026": "2600",
+        "2027": "2700",
     }
 
     def scrape(self, chamber=None, session=None, only_bills=None):
+        extras = next(
+            s.get("extras", {})
+            for s in self.jurisdiction.legislative_sessions
+            if s["identifier"] == session
+        )
+        self.speaker = extras.get("house_speaker")
+        if not self.speaker:
+            self.warning(
+                f"No house_speaker in {session} extras; roll calls will list the title"
+            )
         chambers = [chamber] if chamber else ["upper", "lower"]
         for chamber in chambers:
             yield from self.scrape_chamber(chamber, session, only_bills)
@@ -56,7 +98,7 @@ class OKBillScraper(Scraper):
         self.scrape_subjects(chamber, session)
 
         url = "https://webapps.oklegislature.gov/WebApplication3/WebForm1.aspx"
-        form_page = html.fromstring(self.get(url).text)
+        form_page = html.fromstring(self.get(url, verify=False).text)
 
         if chamber == "upper":
             chamber_letter = "S"
@@ -80,16 +122,40 @@ class OKBillScraper(Scraper):
         for hidden in form_page.xpath("//input[@type='hidden']"):
             values[hidden.attrib["name"]] = hidden.attrib["value"]
 
-        page = self.post(url, data=values).text
+        # bill pages on www.oklegislature.gov set their own ASP.NET_SessionId
+        session_cookie = self.cookies.get(
+            "ASP.NET_SessionId", domain="webapps.oklegislature.gov"
+        )
+        headers = {
+            "Cookie": f"ASP.NET_SessionId={session_cookie}",
+            "x-oxylabs-force-headers": "1",
+        }
+        response = self.post(url, data=values, headers=headers, verify=False)
+        page = response.text
         page = html.fromstring(page)
         page.make_links_absolute(url)
 
         bill_nums = []
-        for link in page.xpath("//a[contains(@href, 'BillInfo')]"):
+        for row in page.xpath("//tr"):  # [0].xpath("./td[last()]")[0].text_content()
+            title = row.xpath("./td[last()]")[0].text_content()
+            if title.strip() == "Title":
+                # Skip the header row
+                continue
+            if "test bill" in title.lower() or "please disregard" in title.lower():
+                # Skip test bills
+                # some test bills are in a bill number range < 9900
+                # which can overlap with real bills (historically, eg 2024 SB 9134)
+                # so added a title text check for these test bills as well as
+                # the number check below
+                self.warning("skipping likely bad bill due to title %s" % title)
+                continue
+            link = row.xpath(".//a")[0]
             bill_id = link.text.strip()
             bill_num = int(re.findall(r"\d+", bill_id)[0])
             if bill_num >= 9900:
-                self.warning("skipping likely bad bill %s" % bill_id)
+                # We should have skipped test bills with new method above
+                # but leaving this here just in case
+                self.warning("skipping likely bad bill due to identifier %s" % bill_id)
                 continue
             if only_bills is not None and bill_id not in only_bills:
                 self.warning("skipping bill we are not interested in %s" % bill_id)
@@ -99,7 +165,7 @@ class OKBillScraper(Scraper):
 
     def scrape_bill(self, chamber, session, bill_id, url):
         try:
-            page = html.fromstring(self.get(url).text)
+            page = html.fromstring(self.get(url, verify=False).text)
         except scrapelib.HTTPError as e:
             self.warning("error (%s) fetching %s, skipping" % (e, url))
             return
@@ -165,18 +231,16 @@ class OKBillScraper(Scraper):
                 actor = "upper"
 
             attrs = self.categorizer.categorize(action)
-            related_entities = []
-            for item in attrs["committees"]:
-                related_entities.append({"type": "committee", "name": item})
-            for item in attrs["legislators"]:
-                related_entities.append({"type": "legislator", "name": item})
-            bill.add_action(
+            act = bill.add_action(
                 description=action,
                 date=date.strftime("%Y-%m-%d"),
                 chamber=actor,
                 classification=attrs["classification"],
-                related_entities=related_entities,
             )
+            for item in sorted(attrs["committees"]):
+                act.add_related_entity(item, "organization")
+            for item in sorted(attrs["legislators"]):
+                act.add_related_entity(item, "person")
 
         version_table = page.xpath("//table[contains(@id, 'Versions')]")[0]
         # Keep track of already seen versions to prevent processing duplicates.
@@ -231,13 +295,26 @@ class OKBillScraper(Scraper):
         for link in page.xpath(amd_xpath):
             version_url = link.xpath("@href")[0]
             version_name = link.xpath("string(.)").strip()
+            # committee/floor substitutes (PCS, FS) and committee recommendations
+            # (POLREC, SUBREC) are full bill text; FULLPCS/POLPCS/...AMD are amendments
+            codes = set(
+                re.findall(r"\b([A-Z]+)\d*\b", parse.unquote(version_url).upper())
+            )
+            is_full_text = (
+                "FS" in codes
+                or "PCS" in codes
+                or ({"POLREC", "SUBREC"} & codes and "AMD" not in codes)
+            )
             bill.add_version_link(
-                version_name, version_url, media_type="application/pdf"
+                version_name,
+                version_url,
+                classification="" if is_full_text else "amendment",
+                media_type="application/pdf",
             )
 
     def scrape_votes(self, bill, url):
         html_content = unicodedata.normalize(
-            "NFKD", self.get(url).text.replace("\r\n", " ")
+            "NFKD", self.get(url, verify=False).text.replace("\r\n", " ")
         )
         page = html.fromstring(html_content)
 
@@ -396,8 +473,15 @@ class OKBillScraper(Scraper):
                 line = sib.xpath("string()").strip()
                 if "*****" in line or "motion by" in line:
                     break
+                # House headers state the result above the tally, e.g.
+                # "FAILED" / "EMERGENCY" when a two-thirds vote falls short.
+                if not seen_yes and passed is None:
+                    if re.search(r"\bFAILED\b", line):
+                        passed = False
+                    elif re.search(r"\bPASSED\b", line):
+                        passed = True
                 regex = (
-                    r"(YEAS|AYES|NAYS|EXCUSED|VACANT|CONSTITUTIONAL "
+                    r"(YEAS|AYES|NAYS|EXCUSED|VACANT|VACANCY|CONSTITUTIONAL "
                     r"PRIVILEGE|NOT VOTING|N/V)\s*:\s*(\d+)(.*)"
                 )
                 match = re.match(regex, line)
@@ -411,7 +495,7 @@ class OKBillScraper(Scraper):
                         vtype = "excused"
                     elif match.group(1) in ["NOT VOTING", "N/V"] and seen_yes:
                         vtype = "not voting"
-                    elif match.group(1) == "VACANT":
+                    elif match.group(1) in ["VACANT", "VACANCY"]:
                         continue  # skip these
                     elif seen_yes:
                         vtype = "other"
@@ -420,12 +504,11 @@ class OKBillScraper(Scraper):
                         bad_vote = True
                     counts[vtype] += int(match.group(2))
                 elif seen_yes:
-                    for name in line.split("   "):
-                        if not name:
-                            continue
-                        if "HOUSE" in name or "SENATE " in name:
-                            continue
-                        votes[vtype].append(name.strip())
+                    remaining = counts[vtype] - len(votes[vtype])
+                    if remaining > 0:
+                        votes[vtype].extend(
+                            extract_names(line, remaining, self.speaker)
+                        )
 
             if bad_vote:
                 continue
@@ -468,7 +551,7 @@ class OKBillScraper(Scraper):
 
     def scrape_subjects(self, chamber, session):
         form_url = "https://webapps.oklegislature.gov/WebApplication3/WebForm1.aspx"
-        form_html = self.get(form_url).text
+        form_html = self.get(form_url, verify=False).text
         fdoc = html.fromstring(form_html)
 
         # bill types
@@ -491,7 +574,7 @@ class OKBillScraper(Scraper):
             for hidden in fdoc.xpath("//input[@type='hidden']"):
                 values[hidden.attrib["name"]] = hidden.attrib["value"]
             # values = urllib.urlencode(values, doseq=True)
-            page_data = self.post(form_url, data=values).text
+            page_data = self.post(form_url, data=values, verify=False).text
             page_doc = html.fromstring(page_data)
 
             # all links after first are bill_ids

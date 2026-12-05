@@ -108,7 +108,23 @@ class NewHampshire(State):
             "name": "2025 Regular Session",
             "start_date": "2025-01-08",
             "end_date": "2025-06-30",
+            "active": False,
+        },
+        {
+            "identifier": "2026",
+            "classification": "primary",
+            "name": "2026 Regular Session",
+            "start_date": "2026-01-08",
+            "end_date": "2026-06-30",
             "active": True,
+        },
+        {
+            "identifier": "2027",
+            "classification": "primary",
+            "name": "2027 Regular Session",
+            "start_date": "2027-01-06",
+            "end_date": "2027-06-30",
+            "active": False,
         },
     ]
     ignored_scraped_sessions = [
@@ -118,4 +134,4 @@ class NewHampshire(State):
 
     def get_session_list(self):
         # no session list on the site, just every year -- hack to force us to add new year
-        return [str(datetime.datetime.utcnow().year)]
+        return [str(datetime.datetime.now(datetime.timezone.utc).year)]

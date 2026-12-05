@@ -4,6 +4,7 @@ import re
 
 from lxml import html
 from openstates.scrape import Scraper, Bill, VoteEvent
+from utils import get_session_meta
 
 from . import utils
 from . import session_metadata
@@ -27,7 +28,7 @@ class AZBillScraper(Scraper):
             "https://apps.azleg.gov/api/Bill/?billNumber={}&sessionId={}&"
             "legislativeBody={}".format(bill_id, session_id, self.chamber_map[chamber])
         )
-        response = self.get(bill_json_url, timeout=80)
+        response = self.get(bill_json_url, timeout=80, verify=False)
         page = json.loads(response.content.decode("utf-8"))
 
         if not page:
@@ -73,7 +74,14 @@ class AZBillScraper(Scraper):
         versions_url = "https://apps.azleg.gov/api/DocType/?billStatusId={}".format(
             internal_id
         )
-        page = json.loads(self.get(versions_url, timeout=80).content.decode("utf-8"))
+        page = json.loads(
+            self.get(versions_url, timeout=80, verify=False).content.decode("utf-8")
+        )
+        # azleg reuses identical DocumentName values (e.g. multiple
+        # "HOUSE - Commerce - Strike Everything" drafts) for distinct documents
+        # (different Id / content), so track seen names to keep them as
+        # separate versions instead of collapsing into one.
+        seen_version_notes = set()
         for document_set in page:
             type_ = document_set["DocumentGroupName"]
             for doc in document_set["Documents"]:
@@ -88,15 +96,25 @@ class AZBillScraper(Scraper):
                     url = "https://apps.azleg.gov{}".format(url)
 
                 if type_ in version_types:
+                    note = doc["DocumentName"]
+                    if note in seen_version_notes:
+                        note = "{} ({})".format(note, doc["Id"])
+                    seen_version_notes.add(doc["DocumentName"])
+                    classification = "amendment" if "amend" in type_.lower() else ""
+
                     if media_type == "text/html":
                         pdf_url = re.sub("(.docx)?.htm(l)?$", ".pdf", url.lower())
                         bill.add_version_link(
-                            note=doc["DocumentName"],
+                            note=note,
                             url=pdf_url,
                             media_type="application/pdf",
+                            classification=classification,
                         )
                     bill.add_version_link(
-                        note=doc["DocumentName"], url=url, media_type=media_type
+                        note=note,
+                        classification=classification,
+                        url=url,
+                        media_type=media_type,
                     )
                 else:
                     bill.add_document_link(
@@ -109,7 +127,9 @@ class AZBillScraper(Scraper):
         sponsors_url = "https://apps.azleg.gov/api/BillSponsor/?id={}".format(
             internal_id
         )
-        page = json.loads(self.get(sponsors_url, timeout=80).content.decode("utf-8"))
+        page = json.loads(
+            self.get(sponsors_url, timeout=80, verify=False).content.decode("utf-8")
+        )
         for sponsor in page:
             if "Prime" in sponsor["SponsorType"]:
                 sponsor_type = "primary"
@@ -136,10 +156,19 @@ class AZBillScraper(Scraper):
         subjects_url = "https://apps.azleg.gov/api/Keyword/?billStatusId={}".format(
             internal_id
         )
-        page = json.loads(self.get(subjects_url, timeout=80).content.decode("utf-8"))
+        page = json.loads(
+            self.get(subjects_url, timeout=80, verify=False).content.decode("utf-8")
+        )
         for subject in page:
             if subject.get("Name", None):
                 bill.add_subject(subject["Name"])
+
+    def get_action_committee(self, status_actions):
+        committee = None
+        committee_obj = status_actions["Committee"]
+        if committee_obj and committee_obj["TypeName"] != "Floor":
+            committee = committee_obj["CommitteeName"]
+        return committee
 
     def scrape_actions(self, bill, page, self_chamber):
         """
@@ -248,7 +277,7 @@ class AZBillScraper(Scraper):
                 action_date = datetime.datetime.strptime(
                     cleaned_date, "%Y-%m-%dT%H:%M:%S"
                 ).strftime("%Y-%m-%d")
-                bill.add_action(
+                action_instance = bill.add_action(
                     description=status["Action"],
                     chamber={"S": "upper", "H": "lower"}[
                         status["Committee"]["LegislativeBody"]
@@ -256,6 +285,11 @@ class AZBillScraper(Scraper):
                     date=action_date,
                     classification=categories,
                 )
+                committee = self.get_action_committee(status)
+                if committee:
+                    action_instance.add_related_entity(
+                        committee, entity_type="organization"
+                    )
             else:
                 self.info("Action without report date: {}".format(status["Action"]))
         else:
@@ -310,13 +344,18 @@ class AZBillScraper(Scraper):
                 Some example votes don't have every key we expect, either,
                 so we should try to handle comparisons cleanly
                 """
-                result = "fail"
-                if (
-                    action.get("UnanimouslyAdopted", False)
-                    or ayes > nays
-                    or action["Action"] == "Passed"
-                ):
+                # Committee of the Whole voice votes ("do pass", "do pass amended")
+                # have no counts, and "failed to pass" can have more ayes than nays
+                # when a two-thirds vote was needed, so trust the stated action first
+                action_text = action["Action"].lower()
+                if action_text.startswith(("passed", "do pass")):
                     result = "pass"
+                elif action_text.startswith(("failed", "retained")):
+                    result = "fail"
+                elif action.get("UnanimouslyAdopted", False) or ayes > nays:
+                    result = "pass"
+                else:
+                    result = "fail"
 
                 vote = VoteEvent(
                     chamber={"S": "upper", "H": "lower"}[header["LegislativeBody"]],
@@ -331,9 +370,11 @@ class AZBillScraper(Scraper):
                 vote.set_count("no", nays)
                 vote.set_count(
                     "other",
-                    action["Present"]
-                    if "Present" in action and action["Present"]
-                    else 0,
+                    (
+                        action["Present"]
+                        if "Present" in action and action["Present"]
+                        else 0
+                    ),
                 )
                 vote.set_count(
                     "absent",
@@ -341,28 +382,46 @@ class AZBillScraper(Scraper):
                 )
                 vote.set_count(
                     "excused",
-                    action["Excused"]
-                    if "Present" in action and action["Present"]
-                    else 0,
+                    (
+                        action["Excused"]
+                        if "Excused" in action and action["Excused"]
+                        else 0
+                    ),
                 )
                 vote.set_count(
                     "not voting",
-                    action["NotVoting"]
-                    if "NotVoting" in action and action["NotVoting"]
-                    else 0,
+                    (
+                        action["NotVoting"]
+                        if "NotVoting" in action and action["NotVoting"]
+                        else 0
+                    ),
                 )
 
                 for v in action["Votes"]:
-                    vote_type = {"Y": "yes", "N": "no"}.get(v["Vote"], "other")
+                    # "V" marks a vacant seat, listed under the member who
+                    # last held it; it's counted in "Vacant", not as a vote
+                    if v["Vote"] == "V":
+                        continue
+                    vote_type = {
+                        "Y": "yes",
+                        "N": "no",
+                        "NV": "not voting",
+                        "E": "excused",
+                    }.get(v["Vote"], "other")
                     vote.vote(vote_type, v["Legislator"]["FullName"])
                 vote.dedupe_key = f"{resp.url}{action['ReferralNumber']}"
                 yield vote
 
     def scrape(self, chamber=None, session=None):
-        session_id = session_metadata.session_id_meta_data[session]
+        meta = get_session_meta(self, session)
+        session_id = meta.get("extras", {}).get("session_id", None)
+
+        if not session_id:
+            session_id = session_metadata.session_id_meta_data[session]
 
         # Get the bills page to start the session
         req = self.get("https://www.azleg.gov/bills/", timeout=80)
+        session_cookies = dict(req.cookies)
 
         session_form_url = "https://www.azleg.gov/azlegwp/setsession.php"
         form = {"sessionID": session_id}
@@ -375,21 +434,22 @@ class AZBillScraper(Scraper):
         req = self.post(
             url=session_form_url,
             data=form,
-            cookies=req.cookies,
+            cookies=session_cookies,
             headers=headers,
             allow_redirects=True,
         )
+        session_cookies.update(dict(req.cookies))
 
         bill_list_url = "https://www.azleg.gov/bills/"
 
-        page = self.get(bill_list_url, timeout=80, cookies=req.cookies).content
+        page = self.get(bill_list_url, timeout=80, cookies=session_cookies).content
         # There's an errant close-comment that browsers handle
         # but LXML gets really confused.
         page = page.replace(b"--!>", b"-->")
         page = html.fromstring(page)
-        assert (
-            len(page.xpath(f"//option[@value={session_id} and @selected]")) == 1
-        ), "Session ID not in bill list"
+        assert len(page.xpath(f"//option[@value={session_id} and @selected]")) == 1, (
+            "Session ID not in bill list"
+        )
 
         bill_rows = []
         chambers = [chamber] if chamber else ["upper", "lower"]

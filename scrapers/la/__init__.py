@@ -248,6 +248,7 @@ class Louisiana(State):
             "start_date": "2024-01-15",
             "end_date": "2024-01-23",
             "active": False,
+            "extras": {"senate_president": "Henry", "house_speaker": "DeVillier"},
         },
         {
             "_scraped_name": "2024 Second Extraordinary Session",
@@ -257,6 +258,7 @@ class Louisiana(State):
             "start_date": "2024-02-19",
             "end_date": "2024-03-06",
             "active": False,
+            "extras": {"senate_president": "Henry", "house_speaker": "DeVillier"},
         },
         {
             "_scraped_name": "2024 Third Extraordinary Session",
@@ -266,6 +268,7 @@ class Louisiana(State):
             "start_date": "2024-11-01",
             "end_date": "2024-11-29",
             "active": False,
+            "extras": {"senate_president": "Henry", "house_speaker": "DeVillier"},
         },
         {
             "_scraped_name": "2024 Regular Session",
@@ -275,6 +278,7 @@ class Louisiana(State):
             "start_date": "2024-03-11",
             "end_date": "2024-06-03",
             "active": False,
+            "extras": {"senate_president": "Henry", "house_speaker": "DeVillier"},
         },
         {
             "_scraped_name": "2025 Regular Session",
@@ -283,7 +287,32 @@ class Louisiana(State):
             "name": "2025 Regular Session",
             "start_date": "2025-04-14",
             "end_date": "2025-06-12",
+            "active": False,
+            "extras": {"senate_president": "Henry", "house_speaker": "DeVillier"},
+        },
+        {
+            "_scraped_name": "2025 First Extraordinary Session",
+            "classification": "special",
+            "identifier": "2025s1",
+            "name": "2025 First Extraordinary Session",
+            "start_date": "2025-10-23",
+            "end_date": "2025-10-24",  # TODO: EST
+            "active": False,
+            "extras": {
+                "session_id": "251ES",
+                "senate_president": "Henry",
+                "house_speaker": "DeVillier",
+            },
+        },
+        {
+            "_scraped_name": "2026 Regular Session",
+            "classification": "primary",
+            "identifier": "2026",
+            "name": "2026 Regular Session",
+            "start_date": "2026-03-09",
+            "end_date": "2026-06-01",
             "active": True,
+            "extras": {"senate_president": "Henry", "house_speaker": "DeVillier"},
         },
     ]
     ignored_scraped_sessions = [
@@ -339,6 +368,5 @@ class Louisiana(State):
     def get_session_list(self):
         return url_xpath(
             "https://www.legis.la.gov/Legis/SessionInfo/SessionInfo.aspx",
-            '//table[@id="ctl00_ctl00_PageBody_DataListSessions"]//a[contains'
-            '(text(), "Session")]/text()',
+            '//select[@id="ctl00_ctl00_PageBody_ddlSessions"]/option/text()',
         )

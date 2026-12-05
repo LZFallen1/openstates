@@ -20,7 +20,7 @@ class SDEventScraper(Scraper):
         meetings = self.get(url).json()
 
         for row in meetings["sessionMeetings"]:
-            if row["NoMeeting"] is True:
+            if row["NoMeeting"] is True or row["DocumentId"] is None:
                 continue
 
             com_name = row["CommitteeFullName"]
@@ -64,7 +64,7 @@ class SDEventScraper(Scraper):
             event.dedupe_key = event_name
             yield event
 
-    def scrape(self):
+    def scrape(self, session=None):
 
         yield from self.scrape_schedule_file()
         # SD is weird because they don't have individual 'events' that have their own IDs.
@@ -74,7 +74,7 @@ class SDEventScraper(Scraper):
         # but it only shows future meetings, so we wouldn't be able to scrape minutes and audio
         # so instead, do it by committee page
 
-        session_id = self.get_current_session_id()
+        session_id = self.get_current_session_id(session)
 
         coms_url = (
             f"https://sdlegislature.gov/api/SessionCommittees/Session/{session_id}"
@@ -82,7 +82,6 @@ class SDEventScraper(Scraper):
         coms = self.get(coms_url).json()
 
         for com in coms:
-
             # temporary store for the events,
             # because the state lists all the various bits separately
             events_by_date = {}
@@ -206,14 +205,26 @@ class SDEventScraper(Scraper):
 
         return event
 
-    def get_current_session_id(self):
+    def get_current_session_id(self, session):
         session_url = "https://sdlegislature.gov/api/Sessions/"
         sessions = self.get(session_url).json()
-        for session in sessions[::-1]:
-            if session["SpecialSession"] is False and session["CurrentSession"] is True:
-                return session["SessionId"]
 
-    def scrape_agendas_and_bills(self, event, document_id):
+        # first see if we can match to our expected session identifier
+        for api_session in sessions[::-1]:
+            if api_session["Year"] == session:
+                return api_session["SessionId"]
+
+        for api_session in sessions[::-1]:
+            if (
+                api_session["SpecialSession"] is False
+                and api_session["CurrentSession"] is True
+            ):
+                return api_session["SessionId"]
+
+        self.error(f"Could not find current API session ID for {session}")
+
+    def scrape_agendas_and_bills(self, event: Event, document_id: str):
+
         agenda_url = f"https://sdlegislature.gov/api/Documents/{document_id}.html"
 
         try:

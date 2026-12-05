@@ -1,7 +1,9 @@
 import re
 import datetime
+import lxml.etree
 import lxml.html
 import pytz
+import requests
 from collections import defaultdict
 
 from openstates.scrape import Scraper, Bill, VoteEvent
@@ -51,7 +53,7 @@ class NYBillScraper(Scraper):
         title = bill["title"].strip()
 
         if not title:
-            self.logger.warn("Bill missing title.")
+            self.logger.warning("Bill missing title.")
             return
 
         # Determine the chamber the bill originated from.
@@ -61,10 +63,10 @@ class NYBillScraper(Scraper):
             bill_chamber = "lower"
         else:
             warning = "Could not identify chamber for {}."
-            self.logger.warn(warning).format(bill_id)
+            self.logger.warning(warning).format(bill_id)
 
         senate_url = (
-            "http://www.nysenate.gov/legislation/bills/{bill_session}/" "{bill_id}"
+            "http://www.nysenate.gov/legislation/bills/{bill_session}/{bill_id}"
         ).format(bill_session=bill["session"], bill_id=bill_id)
 
         # assembly_url = (
@@ -186,8 +188,6 @@ class NYBillScraper(Scraper):
         # 1000 is the current maximum returned record limit for all Open
         # Legislature API calls that use the parameter.
         limit = 1000
-        # Flag whether to retrieve full bill data.
-        full = True
         while True:
             # Updating the offset before the page matters here.
             offset = limit * page + 1
@@ -221,12 +221,13 @@ class NYBillScraper(Scraper):
                     )
                 )
             else:
+                # Bill listing no longer returns full bills; this returns
+                # summaries only. Full bill data is fetched per-bill below.
                 response = self.api_client.get(
                     "bills",
                     session_year=start_year,
                     limit=limit,
                     offset=offset,
-                    full=full,
                 )
 
             if (
@@ -246,6 +247,17 @@ class NYBillScraper(Scraper):
                         "bill",
                         session_year=bill["item"]["session"],
                         bill_id=bill["item"]["printNo"],
+                        summary=False,
+                        detail=True,
+                    )
+                    bill = resp["result"]
+                else:
+                    # The bill listing only returns summaries now, so fetch
+                    # the full bill individually.
+                    resp = self.api_client.get(
+                        "bill",
+                        session_year=bill["session"],
+                        bill_id=bill["basePrintNo"],
                         summary=False,
                         detail=True,
                     )
@@ -370,14 +382,25 @@ class NYBillScraper(Scraper):
             chamber = chamber_map[action["chamber"].lower()]
             action_datetime = datetime.datetime.strptime(action["date"], "%Y-%m-%d")
             action_date = action_datetime.date()
-            types, _ = NYBillScraper.categorizer.categorize(action["text"])
+            action_description = action["text"]
+            types, _ = NYBillScraper.categorizer.categorize(action_description)
 
-            bill.add_action(
-                action["text"],
+            action_instance = bill.add_action(
+                action_description,
                 action_date.strftime("%Y-%m-%d"),
                 chamber=chamber,
                 classification=types,
             )
+
+            if "referral-committee" in types:
+                match = re.search(
+                    r"REFERRED TO (.+)", action_description, flags=re.IGNORECASE
+                )
+                if match:
+                    committee = match.group(1).strip()
+                    action_instance.add_related_entity(
+                        committee, entity_type="organization"
+                    )
 
         # Handling of sources follows. Sources serving either chamber
         # maintain duplicate data, so we can see certain bill data
@@ -400,7 +423,20 @@ class NYBillScraper(Scraper):
         for vote_data in bill_data["votes"]["items"]:
             yield self._parse_senate_votes(vote_data, bill, api_url)
 
-        yield from self.scrape_assembly_votes(session, bill, assembly_url, bill_id)
+        # catches votes cast after the index was built
+        assembly_rollcall = any(
+            action["chamber"] == "ASSEMBLY"
+            and action["text"].startswith(
+                ("PASSED ASSEMBLY", "DEFEATED IN ASSEMBLY", "MOTION TO DISCHARGE")
+            )
+            for action in bill_data["actions"]["items"]
+        )
+        if (
+            self.assembly_voted is None
+            or bill_id in self.assembly_voted
+            or assembly_rollcall
+        ):
+            yield from self.scrape_assembly_votes(session, bill, assembly_url, bill_id)
 
         # A little strange the way it works out, but the Assembly
         # provides the HTML version documents and the Senate provides
@@ -464,6 +500,44 @@ class NYBillScraper(Scraper):
 
         yield bill
 
+    def _assembly_floor_voted_bills(self):
+        # Assembly advanced search can list the bills voted on each floor
+        # vote date. Returns None (fetch every bill's vote page) on any doubt.
+        url = "https://nyassembly.gov/leg/?sh=advanced"
+        form = dict(term=self.term_start_year, leg_type="A", house="", by="a")
+        voted = set()
+        try:
+            doc = lxml.html.fromstring(
+                self.post(url, data={**form, "evt_fld": "Term"}, verify=False).content
+            )
+            dates = doc.xpath('//select[@name="floor_vote"]/option/@value')
+            dates = [d for d in dates if d]
+            if not dates:
+                self.warning("No Assembly floor vote dates found")
+                return None
+            for date in dates:
+                doc = lxml.html.fromstring(
+                    self.post(
+                        url,
+                        data={**form, "floor_vote": date, "evt_fld": "Search"},
+                        verify=False,
+                    ).content
+                )
+                count = doc.xpath('string(//div[@id="bill_count_div"]/span)')
+                bills = doc.xpath('//div[@id="vcontent_div"]//li/a/text()')
+                if count != str(len(bills)):
+                    self.warning(
+                        f"Assembly floor votes {date}: {count} != {len(bills)}"
+                    )
+                    return None
+                # A00112 -> A112, to match basePrintNo
+                voted.update(re.sub(r"^([A-Z])0+", r"\1", b.strip()) for b in bills)
+        except (requests.exceptions.RequestException, lxml.etree.ParserError) as e:
+            self.warning(f"Assembly floor vote index failed: {e}")
+            return None
+        self.info(f"{len(voted)} bills have Assembly floor votes on {len(dates)} dates")
+        return voted
+
     def scrape_assembly_votes(self, session, bill, assembly_url, bill_id):
         # parse the bill data page, finding the latest html text
         # default_fld=/leg_video= removes bill summary table from content
@@ -480,7 +554,6 @@ class NYBillScraper(Scraper):
             vote_motions = []
             additional_votes_on_motion = 2
             for table in doc.xpath("//table"):
-
                 date = table.xpath('caption/span[contains(., "DATE:")]')
                 if not date or len(date) == 0:
                     continue
@@ -518,6 +591,16 @@ class NYBillScraper(Scraper):
                 nv_count = 0
                 other_count = 0
 
+                # vote-name divs are siblings of the table (not children),
+                # all wrapped in a shared floor-vote-container, so walk
+                # siblings until the next table to scope votes to this one
+                vote_name_divs = []
+                for sibling in table.itersiblings():
+                    if sibling.tag == "table":
+                        break
+                    if sibling.get("class") == "vote-name":
+                        vote_name_divs.append(sibling)
+
                 votes = [
                     (
                         div.xpath('string(div[@class="vote"])')
@@ -525,7 +608,7 @@ class NYBillScraper(Scraper):
                         .strip(),
                         div.xpath('string(div[@class="name"])').strip(),
                     )
-                    for div in table.xpath('//div[@class="vote-name"]')
+                    for div in vote_name_divs
                 ]
 
                 vote_dictionary = {
@@ -539,6 +622,8 @@ class NYBillScraper(Scraper):
 
                 for vote_pair in votes:
                     vote_val, name = vote_pair
+                    if name == "Mr. Speaker":
+                        name = self.speaker or name
                     vote.vote(vote_dictionary[vote_val], name)
                     if vote_val == "AB":
                         absent_count += 1
@@ -581,6 +666,20 @@ class NYBillScraper(Scraper):
     def scrape(self, session=None, bill_no=None, window=None):
         self.api_client = OpenLegislationAPIClient(self)
         self.term_start_year = session.split("-")[0]
+        # Assembly floor rolls list the Speaker as "Mr. Speaker"
+        self.speaker = next(
+            s.get("extras", {}).get("assembly_speaker")
+            for s in self.jurisdiction.legislative_sessions
+            if s["identifier"] == session
+        )
+        if not self.speaker:
+            self.warning(
+                f"No assembly_speaker in {session} session extras; "
+                "Assembly roll calls will list the title"
+            )
+        self.assembly_voted = (
+            None if bill_no or window else self._assembly_floor_voted_bills()
+        )
 
         for bill in self._generate_bills(session, window):
             if bill_no:

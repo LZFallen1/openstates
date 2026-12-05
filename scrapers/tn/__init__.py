@@ -143,8 +143,8 @@ class Tennessee(State):
             "identifier": "114",
             "name": "114th Regular Session (2025-2026)",
             "start_date": "2025-01-14",
-            "end_date": "2025-04-25",
-            "active": True,
+            "end_date": "2026-04-25",
+            "active": False,
         },
         {
             "_scraped_name": "First Extraordinary Session (January 2025)",
@@ -153,6 +153,24 @@ class Tennessee(State):
             "name": "114th First Extraordinary Session (January 2025)",
             "start_date": "2025-01-27",
             "end_date": "2025-01-31",
+            "active": False,
+        },
+        {
+            "_scraped_name": "Second Extraordinary Session (May 2026)",
+            "classification": "special",
+            "identifier": "114S2",
+            "name": "114th Second Extraordinary Session (May 2026)",
+            "start_date": "2026-05-05",
+            "end_date": "2026-05-08",
+            "active": False,
+        },
+        {
+            "_scraped_name": "115th General Assembly",
+            "classification": "primary",
+            "identifier": "115",
+            "name": "115th Regular Session (2027-2028)",
+            "start_date": "2027-01-12",
+            "end_date": "2027-04-25",
             "active": True,
         },
     ]
@@ -181,16 +199,16 @@ class Tennessee(State):
         ]
 
         # check to see if regular session index page has a link to a special session
-        current_special_session_links = [
-            x
+        current_special_session_names = [
+            x.strip()
             for x in url_xpath(
-                "https://wapp.capitol.tn.gov/apps/indexes/",
-                '//a[contains(text(), "Extraordinary Session")]/text()',
+                "https://wapp.capitol.tn.gov/apps/Indexes/BillsByIndex",
+                '//select[@id="ssDropdown"]/option/text()',
                 verify=False,
             )
         ]
         current_special_sessions = [
-            x.replace("Bill Index", "").strip() for x in current_special_session_links
+            x.replace("Bill Index", "").strip() for x in current_special_session_names
         ]
 
         return archived_sessions + current_special_sessions

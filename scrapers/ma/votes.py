@@ -18,12 +18,27 @@ class VoteTotalMismatch(Exception):
 
 class MAVoteScraper(Scraper):
     def scrape(self, session=None):
-        # yield from HouseJournalDirectory().do_scrape()
-        yield from SenateJournalDirectory().do_scrape()
+        speaker = next(
+            (
+                s.get("extras", {}).get("house_speaker")
+                for s in self.jurisdiction.legislative_sessions
+                if s["identifier"] == session
+            ),
+            None,
+        )
+        yield from HouseJournalDirectory(session=session, speaker=speaker).do_scrape(
+            scraper=self
+        )
+        yield from SenateJournalDirectory(session=session).do_scrape(scraper=self)
 
 
 class HouseJournalDirectory(HtmlPage):
-    source = URL("http://malegislature.gov/Journal/House/192", verify=False)
+    source = URL("https://malegislature.gov/Journal/House/", verify=False)
+
+    def __init__(self, source=None, session=None, speaker=None):
+        super().__init__(source=source or self.source)
+        self.session = session
+        self.speaker = speaker
 
     def process_page(self):
         # find all links to a file called RollCalls
@@ -32,32 +47,38 @@ class HouseJournalDirectory(HtmlPage):
             x for x in XPath("//a/@href").match(self.root) if x.endswith("RollCalls")
         ]
         for rc in roll_calls:
-            vote_events = HouseRollCall(source=URL(rc, verify=False)).do_scrape()
-            for vote_event in vote_events:
-                vote_event.add_source(self.source.url, note="House journal listing")
-                yield vote_event
+            yield HouseRollCall(
+                source=URL(rc, verify=False),
+                session=self.session,
+                speaker=self.speaker,
+                listing_url=self.source.url,
+            )
 
 
 class SenateJournalDirectory(HtmlListPage):
     source = URL("https://malegislature.gov/Journal/Senate", verify=False)
     votes_list = []
 
+    def __init__(self, source=None, session=None):
+        super().__init__(source=source or self.source)
+        self.session = session
+
     def process_page(self):
         # Find all link to each month
         month_links = XPath("//a[@aria-controls='journalList']/@href").match(self.root)
         for month_link in month_links:
-            vote_events = SenateJournalMonth(
-                source=URL(month_link, verify=False), votes_list=self.votes_list
-            ).do_scrape()
-            for vote_event in vote_events:
-                # vote_event.add_source(self.source.url, note="Senate jouenal listing")
-                yield vote_event
+            yield SenateJournalMonth(
+                source=URL(month_link, verify=False),
+                votes_list=self.votes_list,
+                session=self.session,
+            )
 
 
 class SenateJournalMonth(HtmlListPage):
-    def __init__(self, source, votes_list):
+    def __init__(self, source, votes_list, session=None):
         super().__init__(source=source)
         self.votes_list = votes_list
+        self.session = session
 
     def process_page(self):
         journal_pdf_links = XPath("//tr/td/a/@href").match(self.root)
@@ -67,7 +88,9 @@ class SenateJournalMonth(HtmlListPage):
             #     "https://malegislature.gov/Journal/Senate/193/768/sj03232023_0100PM.pdf",
             # ):
             yield SenateJournal(
-                source=URL(journal_pdf_link, verify=False), votes_list=self.votes_list
+                source=URL(journal_pdf_link, verify=False),
+                votes_list=self.votes_list,
+                session=self.session,
             )
 
 
@@ -84,13 +107,7 @@ class SenateJournal(PdfPage):
         f"{motion_and_vote_total}.*?{vote_id}.*?{vote_section}", re.DOTALL
     )
 
-    not_name_re = re.compile(
-        r"^(\d|UNCORRECTED|Joint Rules|\.|Real ID,-- homeless"
-        r"|Pharmacists,-- PrEP\."
-        r"|Brewster,-- land\."
-        r"|Provincetown,-wastewater"
-        r")"
-    )
+    not_name_re = re.compile(r"^(\d|UNCORRECTED|Joint Rules|\.)")
 
     precise_motion = r"question on\s+(.+)\s+was determined"
     precise_motion_re = re.compile(precise_motion, re.DOTALL)
@@ -112,9 +129,10 @@ class SenateJournal(PdfPage):
     bill_id = None
     vote_date = None
 
-    def __init__(self, source, votes_list):
+    def __init__(self, source, votes_list, session=None):
         super().__init__(source=source)
         self.votes_list = votes_list
+        self.session = session
 
     def process_date(self):
         # Find the match
@@ -146,7 +164,7 @@ class SenateJournal(PdfPage):
         # If they disagree on number of matches, the scraper will not get
         # the data correctly so emit a warning and skip this pdf.
         if not (len(votes_mt) == len(votes_s) == len(votes_id)):
-            self.logger.warn(
+            self.logger.warning(
                 f"\nCould not accurately parse votes for "
                 f"{self.source.url}\n"
                 f"len(votes_mt):{len(votes_mt)}\n"
@@ -168,7 +186,7 @@ class SenateJournal(PdfPage):
     def parse_match(self, match, index):
         bill_id = self.get_bill_id(index)
         if not bill_id:
-            self.logger.warn(
+            self.logger.warning(
                 f"No valid bill id found preceding vote lines in {self.source.url}"
             )
             return {}
@@ -208,7 +226,7 @@ class SenateJournal(PdfPage):
         if motion_text:
             motion_text = motion_text.group(1)
         else:
-            self.logger.warn(
+            self.logger.warning(
                 f"No valid motion text found preceding vote lines in {self.source}"
             )
             return
@@ -223,7 +241,7 @@ class SenateJournal(PdfPage):
                 break
 
         if not vote_classification:
-            self.logger.warn(
+            self.logger.warning(
                 f"""
                 No vote_classification from {single_line_motion}" in journal at {self.source.url}
                 """
@@ -240,8 +258,6 @@ class SenateJournal(PdfPage):
         # if possible_total_nv is None:
         #     possible_total_nv = "0"
         # total_nv = int(possible_total_nv)
-
-        # vote_number = match.group("votenumber")
 
         # Get list of voter names for each section
         yea_voters = self.find_names(match.group("yealines"))
@@ -277,7 +293,7 @@ class SenateJournal(PdfPage):
         yea_mismatch = first_total_yea != total_yea
         nay_mismatch = first_total_nay != total_nay
         if yea_mismatch or nay_mismatch:
-            self.logger.warn(
+            self.logger.warning(
                 f"Cannot accurately parse to determine margins for vote {index + 1} in {self.source.url}"
             )
             return {}
@@ -288,20 +304,35 @@ class SenateJournal(PdfPage):
         for miscount in yea_matches_miscount, nay_matches_miscount:
             # Allows for minor miscount in cases of PDF formatting issues
             if abs(miscount) > determinative_margin:
-                self.logger.warn(
+                self.logger.warning(
                     f"Cannot accurately parse to determine margins for vote {index + 1} in {self.source.url}"
                 )
                 return {}
+        if bill_id[0] == "H":
+            bill_chamber = "lower"
+        elif bill_id[0] == "S":
+            bill_chamber = "upper"
+        else:
+            raise Exception(f"Unexpected bill ID to parse chamber: {bill_id}")
 
         vote_event = VoteEvent(
             chamber="upper",
-            legislative_session="193rd",
+            legislative_session=self.session,
             start_date=self.vote_date,
             motion_text=normalized_motion,
             bill=bill_id,
             result="pass" if vote_passed else "fail",
             classification=vote_classification,
+            bill_chamber=bill_chamber,
+            identifier=match.group("votenumber"),
         )
+
+        vote_event.set_count("yes", total_yea)
+        vote_event.set_count("no", total_nay)
+        for name in yea_voters:
+            vote_event.yes(name)
+        for name in nay_voters:
+            vote_event.no(name)
 
         vote_event.add_source(self.source.url)
 
@@ -309,9 +340,14 @@ class SenateJournal(PdfPage):
 
     # Finds names in text, ignoring some common phrases and empty lines
     def find_names(self, text):
-        text = [x.strip() for x in text.split("\n")]
+        text = [x.strip().rstrip(" -") for x in text.split("\n")]
         text = [x for x in text if x != ""]
-        names = [x for x in text if not self.not_name_re.match(x) and "," in x]
+        # ",-" marks page headers like "Brewster,-- land."
+        names = [
+            x
+            for x in text
+            if not self.not_name_re.match(x) and "," in x and ",-" not in x
+        ]
 
         return names
 
@@ -323,7 +359,7 @@ class SenateJournal(PdfPage):
             chamber, number = bill_id_match[-1]
             self.bill_id = f"{chamber[0]} {number}"
         if not self.bill_id:
-            self.logger.warn(
+            self.logger.warning(
                 f"No preceding bill id for vote {index + 1} in {self.source.url}"
             )
         return self.bill_id
@@ -337,7 +373,18 @@ class HouseVoteRecordParser:
     bill_re = re.compile(r"(h|s)\.? ?(\d+) ?(.*)", re.IGNORECASE)
     number_re = re.compile(r"no\.? ?(\d+)", re.IGNORECASE)
 
-    def __init__(self, vote_text):
+    # One "<vote letter> <name>" cell of the roll grid in `pdftotext -layout`
+    # output, e.g. "Y   Mr. Speaker" or "N   Tyler *". Each letter is paired
+    # with the name printed beside it. Without -layout, pdftotext emits the
+    # letter columns in a different order than the names, so zipping two
+    # separately collected lists attached votes to the wrong legislators.
+    cell_re = re.compile(
+        r"(?:^|(?<=\s))([YNXP])\s+(\S(?:.*?\S)?)(?=\s{2,}[YNXP]\s|\s*$)"
+    )
+    time_re = re.compile(r"\d{2}/\d{2}/\d{4} \d{1,2}:\d{2} [AP]M")
+
+    def __init__(self, vote_text, session=None, speaker=None):
+        self.speaker = speaker
         self.votes = []
         self.names = []
         self.time = None
@@ -348,67 +395,48 @@ class HouseVoteRecordParser:
         self.vote_number = None
         self.motion = None
         self.motion_parts = []
-        lines = vote_text.split("\n")
+        self.session = session
         self.raw = vote_text
-        for line in lines:
+        for line in vote_text.split("\n"):
             self.read_line(line)
 
     def read_line(self, line):
-        line = line.strip()
+        stripped = line.strip()
 
         # These lines contain no useful info and are skipped
-        blank = line in ["\x0c", ""]
-        contains_equal = "=" in line
-        yea_and_nay = line == "Yea and Nay"
-        if blank or contains_equal or yea_and_nay:
-            pass
+        if stripped in ["\x0c", ""] or "=" in stripped:
+            return
 
-        # Check for vote number. When the vote number is found, we can be sure
-        # that all the motion text has been read.
-        elif (match := self.number_re.match(line)) is not None:
-            self.vote_number = int(match.group(1))
-            self.motion = " ".join(self.motion_parts)
+        # Header: motion lines, then "Yea and Nay <date time>", then
+        # "No. <n>  <yeas> YEAS  <nays> NAYS  <n/v> N/V" on one line.
+        if self.vote_number is None:
+            if (match := self.time_re.search(stripped)) is not None:
+                when = dt.datetime.strptime(match.group(0), "%m/%d/%Y %I:%M %p")
+                self.time = self.tz.localize(when)
+            elif (match := self.number_re.match(stripped)) is not None:
+                self.vote_number = int(match.group(1))
+                self.motion = " ".join(self.motion_parts)
+                if (bill_match := self.bill_re.match(self.motion)) is not None:
+                    self.bill_id = f"{bill_match.group(1)}{bill_match.group(2)}"
+                if (total := self.total_yea_re.search(stripped)) is not None:
+                    self.total_yea = int(total.group(1))
+                if (total := self.total_nay_re.search(stripped)) is not None:
+                    self.total_nay = int(total.group(1))
+                if (total := self.total_nv_re.search(stripped)) is not None:
+                    self.total_nv = int(total.group(1))
+            else:
+                self.motion_parts.append(stripped)
+            return
 
-        # Check for time
-        elif ":" in line:
-            when = dt.datetime.strptime(line, "%m/%d/%Y %I:%M %p")
-            when = self.tz.localize(when)
-            self.time = when
-
-        # Check for vote totals
-        elif (match := self.total_yea_re.match(line)) is not None:
-            self.total_yea = int(match.group(1))
-
-        elif (match := self.total_nay_re.match(line)) is not None:
-            self.total_nay = int(match.group(1))
-
-        elif (match := self.total_nv_re.match(line)) is not None:
-            self.total_nv = int(match.group(1))
-
-        # line is vote type
-        # Y is sometimes read as P by the pdf reader.
-        elif line in ["Y", "N", "X", "P"]:
-            self.votes.append(line)
-
-        # Read the line as motion, motion text may come through as multiple
-        # lines so append the line to an array.
-        elif self.vote_number is None:
-            self.motion_parts.append(line)
-
-        # At this point, the line is assumed to contain a name.
-
-        # Special case where pdf reader mistakenly joins two names together into
-        # a single line. This can happen if the first name starts with a double
-        # '--'. This can cause the next name in the list to be joined with
-        # this line. e.g. "--Jones-Smith" instead of "--Jones--" and "Smith" on
-        # separate lines.
-        elif line.startswith("--"):
-            all_names = [x for x in line[2:].split("-") if x]
-            self.names.extend(all_names)
-
-        # The line is a single name, but may be surrounded by '--'
-        else:
-            self.names.append(line.replace("--", ""))
+        # Roll grid. "*" marks a vote cast after the roll closed, and some
+        # names are printed as "--Name--". Neither mark is part of the name.
+        for vote_val, name in self.cell_re.findall(line):
+            name = name.rstrip(" *").replace("--", "")
+            # The rolls list the presiding officer as "Mr. Speaker"
+            if name == "Mr. Speaker":
+                name = self.speaker or name
+            self.votes.append(vote_val)
+            self.names.append(name)
 
     # Raises an error or writes warning to logger. Returns true if data is valid
     def error_if_invalid(self):
@@ -417,38 +445,53 @@ class HouseVoteRecordParser:
             raise VoteTotalMismatch()
 
     def get_warning(self):
-        # Some votes may not have any motion listed
+        # Some votes may not have any motion listed or without bill_id
+        warning = None
         if not self.motion:
-            return (
+            warning = (
                 f"Found vote with no motion listed, skipping vote #{self.vote_number}"
             )
+        elif not self.bill_id:
+            warning = (
+                f"Vote without a bill identifier, skipping vote #{self.vote_number}"
+            )
+        return warning
 
     def createVoteEvent(self):
         vote_passed = self.total_yea > self.total_nay
 
         # Check for bill id in motion text
-        bill_id = None
-        if (match := self.bill_re.match(self.motion)) is not None:
-            bill_id = f"{match.group(1)}{match.group(2)}"
+        bill_id = self.bill_id
+
+        if bill_id[0] == "H":
+            bill_chamber = "lower"
+        elif bill_id[0] == "S":
+            bill_chamber = "upper"
+        else:
+            raise Exception(f"Unexpected bill ID to parse chamber: {bill_id}")
 
         vote = VoteEvent(
             chamber="lower",
-            legislative_session="193rd",
+            legislative_session=self.session,
             start_date=self.time,
             motion_text=self.motion,
             bill=bill_id,
             result="pass" if vote_passed else "fail",
             classification="passage",
+            bill_chamber=bill_chamber,
         )
 
         vote.set_count("yes", self.total_yea)
         vote.set_count("no", self.total_nay)
+        vote.set_count("not voting", self.total_nv)
 
         vote_dictionary = {
             "Y": "yes",
-            "P": "yes",  # Y's can be misread as P's
             "N": "no",
             "X": "not voting",
+            # P=PRESENT per the sheet's legend; excluded from its YEAS/NAYS/N/V
+            # totals, so it is not a yes.
+            "P": "other",
         }
 
         # Add all individual votes
@@ -458,6 +501,16 @@ class HouseVoteRecordParser:
 
 
 class HouseRollCall(PdfPage):
+    # HouseVoteRecordParser pairs each vote letter with the name beside it,
+    # which needs the columns kept in place.
+    preserve_layout = True
+
+    def __init__(self, source, session=None, speaker=None, listing_url=None):
+        super().__init__(source=source)
+        self.session = session
+        self.speaker = speaker
+        self.listing_url = listing_url
+
     def process_page(self):
         # Each bill vote starts with the same text, so use it as a separator.
         separator = "MASSACHUSETTS HOUSE OF REPRESENTATIVES"
@@ -466,11 +519,14 @@ class HouseRollCall(PdfPage):
         vote_text = self.text.split(separator)[1:]
 
         for vote in vote_text:
-            vote_parser = HouseVoteRecordParser(vote)
+            vote_parser = HouseVoteRecordParser(
+                vote, session=self.session, speaker=self.speaker
+            )
             if (warning := vote_parser.get_warning()) is not None:
-                self.logger.warn(warning)
+                self.logger.warning(warning)
             else:
                 vote_parser.error_if_invalid()
                 vote_event = vote_parser.createVoteEvent()
                 vote_event.add_source(self.source.url, note="Vote record pdf")
+                vote_event.add_source(self.listing_url, note="House journal listing")
                 yield vote_event

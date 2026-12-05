@@ -1,8 +1,10 @@
-import datetime as dt
+import dateutil
 import pytz
 
+import lxml
 from openstates.scrape import Scraper, Event
-from openstates.exceptions import EmptyScrape
+
+from utils.events import match_coordinates
 from utils import LXMLMixin
 
 
@@ -11,122 +13,158 @@ class COEventScraper(Scraper, LXMLMixin):
 
     chamber_names = {"upper": "Senate", "lower": "House"}
 
-    def scrape(self, chamber=None, session=None):
-        url = "http://leg.colorado.gov/content/committees"
-        chambers = [chamber] if chamber else ["upper", "lower"]
-        total_events = 0
+    schedule_url = "https://leg.colorado.gov/schedule"
 
-        for chamber in chambers:
-            if chamber == "lower":
-                xpath = (
-                    '//div/h3[text()="House Committees of Reference"]/../'
-                    'following-sibling::div[contains(@class,"view-content")]/'
-                    'table//td//span[contains(@class,"field-content")]/a/@href'
-                )
-            elif chamber == "upper":
-                xpath = (
-                    '//div/h3[text()="Senate Committees of Reference"]/../'
-                    'following-sibling::div[contains(@class,"view-content")]/'
-                    'table//td//span[contains(@class,"field-content")]/a/@href'
-                )
-            elif chamber == "other":
-                # All the links under the headers that don't contain "House" or "Senate"
-                xpath = (
-                    '//div/h3[not(contains(text(),"House")) and '
-                    'not(contains(text(),"Senate"))]/../'
-                    'following-sibling::div[contains(@class,"view-content")]/'
-                    'table//td//span[contains(@class,"field-content")]/a/@href'
-                )
+    def clean(self, text):
+        if isinstance(text, list):
+            if not text:
+                return ""
+            first = text[0]
+            if hasattr(first, "text_content"):
+                return first.text_content().strip()
+            return str(first).strip()
+        if hasattr(text, "text_content"):
+            return text.text_content().strip()
+        return str(text).strip()
 
-            page = self.lxmlize(url)
-            com_links = page.xpath(xpath)
-            event_objects = set()
+    def scrape(self):
+        yield from self.scrape_upcoming_events()
 
-            for link in com_links:
-                page = self.lxmlize(link)
-                try:
-                    committee = page.xpath(
-                        '//header/h1[contains(@class,"node__title")]'
-                    )[0].text_content()
-                except Exception:
-                    committee = "no committee"
+        # TODO: past events aren't stable enough yet, but write a scraper to get
+        # additional info when it's posted
 
-                hearing_links = page.xpath(
-                    '//div[contains(@class,"schedule-item-content")]' "/h4/a/@href"
-                )
+    def scrape_upcoming_events(self):
+        """
+        Fetches the schedule page (a single static page) and yields Events.
 
-                for link in hearing_links:
-                    event_name = f"{chamber}#{committee}#{link}"
-                    if event_name in event_objects:
-                        self.logger.warning(f"Duplicate event: {event_name}")
-                        continue
-                    event_objects.add(event_name)
-                    try:
-                        page = self.lxmlize(link)
+        The site has two known layouts:
 
-                        title = page.xpath(
-                            '//header/h1[contains(@class,"node-title")]'
-                        )[0]
-                        title = title.text_content().strip()
+        1. Interim layout (currently active): ``div.interim-schedule-table``
+           blocks, each with an ``h3`` date heading and a table of events with
+           columns Time / Activity / Location / Agenda / Audio.
 
-                        if chamber in self.chamber_names:
-                            title = f"{self.chamber_names[chamber]} {title}"
+        2. In-session layout (used when the legislature is meeting):
+           ``div.tab-content.standard-table`` day blocks with an ``h3`` date
+           heading and a similar events table. This is the legacy layout the
+           previous scraper targeted, kept as a fallback.
+        """
+        response = self.get(self.schedule_url)
+        page = lxml.html.fromstring(response.content)
+        page.make_links_absolute(self.schedule_url)
 
-                        date_day = page.xpath(
-                            '//div[contains(@class,"calendar-date")]'
-                        )[0]
-                        date_day = date_day.text_content().strip()
+        yielded = 0
 
-                        details = page.xpath(
-                            '//span[contains(@class, "calendar-details")]'
-                        )[0]
-                        details = details.text_content().split("|")
+        # 1) Interim schedule layout (single static page, no pagination)
+        for day_block in page.cssselect("div.interim-schedule-table"):
+            heading = day_block.cssselect("h3")
+            if not heading:
+                continue
+            event_date = self.clean(heading)
+            for row in day_block.cssselect("table tbody tr"):
+                for event in self.scrape_event_row(row, event_date):
+                    yielded += 1
+                    yield event
 
-                        date_time = details[0].strip()
-                        location = details[1].strip()
-
-                        if "Upon Adjournment" in date_time:
-                            date = dt.datetime.strptime(date_day, "%A %B %d, %Y")
-                        else:
-                            date_str = "{} {}".format(date_day, date_time)
-                            date = dt.datetime.strptime(
-                                date_str, "%A %B %d, %Y %I:%M %p"
-                            )
-
-                        agendas = []
-                        # they overload the bills table w/ other agenda items. colspon=2 is agenda
-                        non_bills = page.xpath(
-                            '//td[@data-label="Hearing Item" and @colspan="2"]'
-                        )
-                        for row in non_bills:
-                            content = row.text_content().strip()
-                            agendas.append(content)
-
-                        agenda = "\n".join(agendas) if agendas else ""
-
-                        event = Event(
-                            name=title,
-                            start_date=self._tz.localize(date),
-                            location_name=location,
-                        )
-
-                        event.add_committee(committee)
-                        if agenda.strip():
-                            event.add_agenda_item(agenda)
-
-                        event.add_source(link)
-                        event.dedupe_key = event_name
-                        bills = page.xpath('//td[@data-label="Hearing Item"]/a')
-                        for bill in bills:
-                            bill_id = bill.text_content().strip()
-
-                            item = event.add_agenda_item("hearing item")
-                            item.add_bill(bill_id)
-                        total_events += 1
+        # 2) In-session layout fallback (legacy structure)
+        if yielded == 0:
+            for day_block in page.cssselect("div.tab-content.standard-table"):
+                heading = day_block.cssselect("h3")
+                if not heading:
+                    continue
+                event_date = self.clean(heading)
+                for row in day_block.cssselect("tbody tr"):
+                    for event in self.scrape_event_row(row, event_date):
+                        yielded += 1
                         yield event
-                    except Exception as e:  # TODO: this is awful
-                        self.logger.warning(f"Event scape for {link} failed: {e}")
-                        pass
 
-        if total_events == 0:
-            raise EmptyScrape
+    def scrape_event_row(self, row: lxml.html.HtmlElement, start_day: str):
+        start_time = self.clean(row.xpath("td[1]"))
+
+        # Committee/activity name: prefer the link text, fall back to cell text
+        com_link = row.xpath("td[2]//a")
+        if com_link:
+            com_name = self.clean(com_link)
+        else:
+            com_name = self.clean(row.xpath("td[2]"))
+
+        if not com_name or not start_time:
+            self.warning(
+                f"Skipping event row with missing name or time: "
+                f"name={com_name!r}, time={start_time!r}"
+            )
+            return
+
+        location = self.clean(row.xpath("td[3]"))
+        location = f"{location}, 200 E Colfax Ave, Denver, CO 80203"
+
+        start = f"{start_day} {start_time}"
+        start = dateutil.parser.parse(start, fuzzy=True)
+        start = self._tz.localize(start)
+
+        event = Event(com_name, start, location, status="tentative")
+        event.add_committee(com_name)
+
+        # Agenda cell (td[4]) may contain an HTML Agenda link and/or a PDF link
+        agenda_link = row.xpath(
+            "td[4]//a[contains(translate(text(), 'AGENDA', 'agenda'), 'agenda')]"
+        )
+        if agenda_link:
+            agenda_url = agenda_link[0].xpath("@href")[0]
+            event.add_document(
+                "Agenda", agenda_url, media_type="text/html", classification="agenda"
+            )
+            self.scrape_agenda_page(event, agenda_url)
+            event.add_source(agenda_url)
+
+        pdf_agenda_link = row.xpath(
+            "td[4]//a[contains(translate(text(), 'PDF', 'pdf'), 'pdf')]"
+        )
+        if pdf_agenda_link:
+            pdf_agenda_url = pdf_agenda_link[0].xpath("@href")[0]
+            event.add_document(
+                "Agenda",
+                pdf_agenda_url,
+                media_type="application/pdf",
+                classification="agenda",
+            )
+
+        # Audio/listen link (td[5]) — surfaced as a media link when present
+        audio_link = row.xpath("td[5]//a/@href")
+        if audio_link:
+            try:
+                event.add_media_link("Audio", audio_link[0], media_type="text/html")
+            except Exception:
+                # add_media_link signature/availability varies; ignore if unsupported
+                pass
+
+        match_coordinates(event, {"200 E Colfax": (39.7393, -104.9645)})
+
+        event.add_source(self.schedule_url)
+
+        yield event
+
+    def scrape_agenda_page(self, event: Event, url: str):
+        page = self.get(url).content
+        page = lxml.html.fromstring(page)
+
+        # New layout: vertical table where each hearing item is a row with
+        # <th>Hearing Item</th><td><span>text</span></td>.
+        rows = page.cssselect(
+            "section.hearing-items-block table.vertical-table tbody tr"
+        )
+        # Legacy layout fallback: horizontal table under the same section.
+        if not rows:
+            rows = page.cssselect("section.hearing-items-block tbody tr")
+
+        for row in rows:
+            # Prefer text inside the <td><span>...</span></td> cell
+            span_text = row.xpath("td//span")
+            if span_text:
+                item = self.clean(span_text)
+            else:
+                td = row.xpath("td")
+                if not td:
+                    continue
+                item = self.clean(td)
+            if item:
+                event.add_agenda_item(item)

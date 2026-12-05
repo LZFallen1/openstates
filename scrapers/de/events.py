@@ -12,6 +12,15 @@ class DEEventScraper(Scraper, LXMLMixin):
 
     _tz = pytz.timezone("US/Eastern")
 
+    # Starting Feb 2026 we get a 403 if we don't pass some headers along
+    # with POST requests
+    post_headers = {
+        "User-Agent": "curl/8.5.0",
+        "Accept": "*/*",
+        "Content-Length": "0",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+
     def scrape_meeting_notice(self, item, url):
         # Since Event Name is not provided for all mettings.
         if "Joint" in str(item["CommitteeName"]):
@@ -35,14 +44,16 @@ class DEEventScraper(Scraper, LXMLMixin):
 
         event.add_committee(name=str(item["CommitteeName"]), id=item["CommitteeId"])
 
-        html_url = f'https://legis.delaware.gov/MeetingNotice?committeeMeetingId={item["CommitteeMeetingId"]}'
+        html_url = f"https://legis.delaware.gov/MeetingNotice?committeeMeetingId={item['CommitteeMeetingId']}"
         event.add_source(html_url)
 
-        page_url = f'https://legis.delaware.gov/json/MeetingNotice/GetCommitteeMeetingItems?committeeMeetingId={item["CommitteeMeetingId"]}'
+        page_url = f"https://legis.delaware.gov/json/MeetingNotice/GetCommitteeMeetingItems?committeeMeetingId={item['CommitteeMeetingId']}"
 
         page_data = []
         try:
-            page_data = self.post(page_url, verify=False).json()["Data"]
+            page_data = self.post(
+                page_url, verify=False, headers=self.post_headers
+            ).json()["Data"]
         except json.decoder.JSONDecodeError:
             # No agenda items
             self.info(f"POST returned nothing on {page_url}")
@@ -50,23 +61,23 @@ class DEEventScraper(Scraper, LXMLMixin):
         for item in page_data:
             a = event.add_agenda_item(description=str(item["ItemDescription"]))
             if item["LegislationDisplayText"] is not None:
-                bill_id = item["LegislationDisplayText"]
-                # e.g. HS 2 for HB 13
-                if "for" in bill_id:
-                    bill_id = bill_id.split(" for ")[1].strip()
+                # e.g. "HS 1 for HB 233 w/ HA 1"
+                bill_id = item["LegislationDisplayText"].split(" w/ ")[0]
+                bill_id = bill_id.split(" for ")[-1].strip()
                 a.add_bill(bill_id)
 
-            event.add_person(
-                name=str(item["PrimarySponsorShortName"]),
-                id=str(item["PrimarySponsorPersonId"]),
-                note="Sponsor",
-            )
+            if item["PrimarySponsorShortName"]:
+                event.add_person(
+                    name=item["PrimarySponsorShortName"],
+                    id=str(item["PrimarySponsorPersonId"]),
+                    note="Sponsor",
+                )
 
         yield event
 
     def scrape(self):
         url = "https://legis.delaware.gov/json/CommitteeMeetings/GetUpcomingCommitteeMeetings"
-        resp = self.post(url, verify=False)
+        resp = self.post(url, verify=False, headers=self.post_headers)
 
         if resp.text == "":
             raise EmptyScrape

@@ -2,6 +2,8 @@ import datetime
 import logging
 import re
 
+from dateutil import parser
+
 from openstates.scrape import Scraper, Bill
 from .apiclient import OregonLegislatorODataClient
 from .utils import index_legislators, get_timezone, url_fix, SESSION_KEYS
@@ -59,7 +61,6 @@ class ORBillScraper(Scraper):
 
         for measure in measures_response:
             bid = "{} {}".format(measure["MeasurePrefix"], measure["MeasureNumber"])
-
             chamber = self.chamber_code[bid[0]]
             bill = Bill(
                 bid.replace(" ", ""),
@@ -87,7 +88,7 @@ class ORBillScraper(Scraper):
                     try:
                         legislator = legislators[legislator_code]
                     except KeyError:
-                        logger.warn(
+                        logger.warning(
                             "Legislator {} not found in session {}".format(
                                 legislator_code, session
                             )
@@ -114,10 +115,15 @@ class ORBillScraper(Scraper):
                     bill.add_version_link(
                         document["VersionDescription"],
                         document_url,
+                        classification=(
+                            "amendment"
+                            if "Amendments to" in document["VersionDescription"]
+                            else ""
+                        ),
                         media_type="application/pdf",
                     )
                 except ValueError:
-                    logger.warn("Duplicate link found for {}".format(document_url))
+                    logger.warning("Duplicate link found for {}".format(document_url))
 
             for agenda_item in measure["CommitteeAgendaItems"]:
                 for document in agenda_item["CommitteeProposedAmendments"]:
@@ -129,8 +135,19 @@ class ORBillScraper(Scraper):
                         bill.add_version_link(
                             amd_name,
                             amendment_url,
+                            classification="amendment",
                             media_type="application/pdf",
                             on_duplicate="ignore",
+                        )
+                    elif "proposed" in document["Meaning"].lower():
+                        dt = parser.isoparse(document["MeetingDate"])
+                        when = dt.date().isoformat()
+                        note_name = f"{when} {document['Meaning']} Amendment {document['AmendmentNumber']}"
+                        bill.add_document_link(
+                            note=note_name,
+                            url=document["ProposedAmendmentUrl"],
+                            date=when,
+                            media_type="application/pdf",
                         )
 
             for action in measure["MeasureHistoryActions"]:

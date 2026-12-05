@@ -213,10 +213,29 @@ class Oregon(State):
             "name": "2025 Regular Session",
             "start_date": "2025-01-21",
             "end_date": "2025-06-30",
+            "active": False,
+        },
+        {
+            "_scraped_name": "2025 1st Special Session",
+            "identifier": "2025S1",
+            "name": "2025 Special Session",
+            "classification": "special",
+            "start_date": "2025-08-29",
+            "end_date": "2025-09-05",  # TODO: approximate
+            "active": False,
+        },
+        {
+            "_scraped_name": "2026 Regular Session",
+            "identifier": "2026R1",
+            "name": "2026 Regular Session",
+            "start_date": "2026-02-02",
+            "end_date": "2026-03-09",
             "active": True,
         },
     ]
     ignored_scraped_sessions = [
+        "2025-2026 Mock Interim",
+        "Mock Session 2026",
         "Mock Session 2025",
         "Mock Session 2024",
         "2023-2024 Interim",

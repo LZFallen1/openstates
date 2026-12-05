@@ -1,16 +1,17 @@
-import requests
+import scrapelib
 from openstates.scrape import State
 from .bills import NJBillScraper
 from .events import NJEventScraper
-
-# don't retry- if a file isn't on FTP just let it go
-settings = dict(SCRAPELIB_RETRY_ATTEMPTS=0)
+from .bills_web import NJBillScraper as NJBillWebScraper
+from .events_web import NJEventScraper as NJEventWebScraper
 
 
 class NewJersey(State):
     scrapers = {
         "bills": NJBillScraper,
+        "bills_web": NJBillWebScraper,
         "events": NJEventScraper,
+        "events_web": NJEventWebScraper,
     }
     legislative_sessions = [
         {
@@ -77,6 +78,14 @@ class NewJersey(State):
             "name": "2024-2025 Regular Session",
             "start_date": "2024-01-09",
             "end_date": "2025-12-31",
+            "active": False,
+        },
+        {
+            "_scraped_name": "2026-2027 Session",
+            "identifier": "222",
+            "name": "2026-2027 Regular Session",
+            "start_date": "2026-01-13",
+            "end_date": "2027-12-31",
             "active": True,
         },
     ]
@@ -92,7 +101,7 @@ class NewJersey(State):
     def get_session_list(self):
         return [
             s["display"]
-            for s in requests.get(
-                "https://www.njleg.state.nj.us/api/downloads/sessions", verify=False
-            ).json()
+            for s in scrapelib.Scraper(retry_attempts=3)
+            .get("https://www.njleg.state.nj.us/api/downloads/sessions", timeout=60)
+            .json()
         ]

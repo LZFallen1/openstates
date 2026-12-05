@@ -1,3 +1,4 @@
+import os
 import re
 import datetime
 from dateutil import parser
@@ -31,20 +32,18 @@ SPONSOR_HOUSE_TO_CHAMBER = {
     "S": "upper",
 }
 
+user_agent = os.getenv("USER_AGENT", "openstates.org <contact@openstates.org>")
+
+headers = {
+    "User-Agent": user_agent,
+}
+
 
 class UTBillScraper(Scraper, LXMLMixin):
     categorizer = Categorizer()
     _TZ = pytz.timezone("America/Denver")
 
     def scrape(self, session=None, chamber=None):
-        # if you need to test on an individual bill...
-        # yield from self.scrape_bill(
-        #             chamber='lower',
-        #             session='2019',
-        #             bill_id='H.B. 87',
-        #             url='https://le.utah.gov/~2019/bills/static/HB0087.html'
-        #         )
-
         if session in SPECIAL_SLUGS:
             session_slug = SPECIAL_SLUGS[session]
         elif "S" in session:
@@ -52,10 +51,18 @@ class UTBillScraper(Scraper, LXMLMixin):
         else:
             session_slug = "{}GS".format(session)
 
+        # if you need to test on an individual bill...
+        # yield from self.scrape_bill(
+        #             'lower',
+        #             '2019',
+        #             'https://le.utah.gov/~2025/bills/static/SR0002.html',
+        #             session_slug,
+        #         )
+
         session_url = "https://le.utah.gov/billlist.jsp?session={}".format(session_slug)
 
         # For some sessions the link doesn't go straight to the bill list
-        doc = self.lxmlize(session_url)
+        doc = self.lxmlize(session_url, headers=headers, verify=False)
 
         # Get all of the show/hide bill list elements
         # in order to get the IDs of the actual bill lists
@@ -93,12 +100,30 @@ class UTBillScraper(Scraper, LXMLMixin):
                     )
 
     def scrape_bill(self, chamber, session, url, session_slug):
-        page = self.lxmlize(url)
+        data = page = None
+        if int(session[:4]) >= 2025:
+            # from 2025 the static page is only a shell its JS fills from the
+            # bill JSON, so skip it
+            data = self.get_bill_json(url, session_slug)
+            bill_id = data["billNumberShort"]
+            title = data["shortTitle"].strip()
+        else:
+            response = self.get(url, headers=headers, verify=False)
+            page = lxml.html.fromstring(response.text)
+            page.make_links_absolute(url)
 
-        bill_id = page.cssselect("#breadcrumb li")[-1].text
+            bill_id = page.cssselect("#breadcrumb li")
+            if len(bill_id) > 0:
+                bill_id = bill_id[-1].text
+            else:
+                raise Exception(
+                    f"Unexpected bill page content at {url}, truncated content {response.text[:500]}"
+                )
 
-        (header,) = page.xpath('//h3[@class="heading"]/text()')
-        title = header.replace(bill_id, "").strip()
+            (header,) = page.xpath(
+                '//h3[@class="heading"]/text() | //h1[@class="heading"]/text()'
+            )
+            title = header.replace(bill_id, "").strip()
 
         if ".B. " in bill_id:
             bill_type = "bill"
@@ -123,13 +148,14 @@ class UTBillScraper(Scraper, LXMLMixin):
         )
         bill.add_source(url)
 
-        primary_info = page.xpath('//div[@id="billsponsordiv"]')
+        primary_info = [] if page is None else page.xpath('//div[@id="billsponsordiv"]')
         if len(primary_info) == 0:
             # starting 2025 seems UT is rendering bill data from an API/JSON
             # but prior years seem to have static-ish HTML
             # so we have two logic branches here
-            # TODO vote processing - need to see what data looks like
-            self.scrape_bill_details_from_api(bill, url, session_slug)
+            if data is None:
+                data = self.get_bill_json(url, session_slug)
+            yield from self.scrape_bill_details_from_api(bill, data, session_slug)
         else:
             yield from self.parse_bill_details_from_html(
                 bill, bill_id, chamber, page, primary_info
@@ -172,7 +198,6 @@ class UTBillScraper(Scraper, LXMLMixin):
             'a[text() and not(text()=" ")]'
         )
         for version in versions:
-
             # sometimes the href is on the following <a> tag and the tag we
             # have has an onclick
             url = version.get("href")
@@ -204,7 +229,7 @@ class UTBillScraper(Scraper, LXMLMixin):
             status_table = page.xpath('//div[@id="billStatus"]//table')[0]
             yield from self.parse_status(bill, status_table, chamber)
 
-    def scrape_bill_details_from_api(self, bill: Bill, bill_url, session_slug: str):
+    def get_bill_json(self, bill_url, session_slug):
         # get bill "filename" from bill_url
         bill_filename = bill_url.split("/")[-1].split(".")[0]
         # use datetime to generate a unix epoch timestamp representing now
@@ -213,8 +238,10 @@ class UTBillScraper(Scraper, LXMLMixin):
         api_url = (
             f"https://le.utah.gov/data/{session_slug}/{bill_filename}.json?_={now}"
         )
-        response = self.get(api_url)
-        data = json.loads(response.content)
+        response = self.get(api_url, verify=False, headers=headers)
+        return json.loads(response.content)
+
+    def scrape_bill_details_from_api(self, bill: Bill, data, session_slug: str):
 
         # Sponsorships
         if "primeSponsorName" in data and data["primeSponsorName"]:
@@ -244,25 +271,24 @@ class UTBillScraper(Scraper, LXMLMixin):
 
         # Versions, subjects, code citations
         subjects = set()
-        # citations = set()
         if "billVersionList" in data:
             for version_data in data["billVersionList"]:
                 # subjects associated with each version, so dedupe
                 for subject_data in version_data["subjectList"]:
                     subjects.add(subject_data["description"])
 
-                # TODO finish citations work
-                # citations associated with each version, dedupe again
-                # for citation_data in version_data["sectionAffectedList"]:
-                #     citations.add(citation_data["secNo"])
+                for citation in version_data.get("sectionAffectedList", []):
+                    bill.add_citation("Utah Code", citation["secNo"], "proposed")
 
                 for doc_data in version_data["billDocs"]:
-                    # Not really sure what's going to be in this array
-                    # just versions? other documents?
-                    # so throw something here if we find surprise
-                    # and improve scraper later
-                    if doc_data["fileName"] != f"{bill_filename}.xml":
-                        self.warning(f"Found unexplored bill version data at {api_url}")
+                    # Some documents in here are not really bill versions, more supplemental documents
+                    doc_type = "version"
+                    if (
+                        doc_data["shortDesc"] == "Fiscal Note"
+                        or "Transmittal Letter" in doc_data["shortDesc"]
+                        or "Committee Report" in doc_data["shortDesc"]
+                    ):
+                        doc_type = "document"
 
                     # There seem to be XML and PDF files on Utah server
                     # the UT bill details page seems to have code to
@@ -270,51 +296,54 @@ class UTBillScraper(Scraper, LXMLMixin):
 
                     if not doc_data["url"].startswith("http"):
                         doc_url = f"https://le.utah.gov{doc_data['url']}"
+                    else:
+                        doc_url = doc_data["url"]
 
-                    if doc_url.endswith("html") or doc_url.endswith("xml"):
+                    if doc_type == "version":
+                        if doc_url.endswith("html") or doc_url.endswith("xml"):
+                            bill.add_version_link(
+                                doc_data["shortDesc"],
+                                doc_url,
+                                media_type="text/xml",
+                            )
+
+                        pdf_filepath = doc_url.replace(".xml", ".pdf")
                         bill.add_version_link(
                             doc_data["shortDesc"],
-                            doc_url,
-                            media_type="text/xml",
+                            pdf_filepath,
+                            media_type="application/pdf",
                         )
-
-                    pdf_filepath = doc_url.replace(".xml", ".pdf")
-                    bill.add_version_link(
-                        doc_data["shortDesc"],
-                        pdf_filepath,
-                        media_type="application/pdf",
-                    )
+                    else:
+                        if doc_url.endswith("html") or doc_url.endswith("xml"):
+                            bill.add_document_link(
+                                doc_data["shortDesc"], doc_url, media_type="text/xml"
+                            )
+                        elif doc_url.lower().endswith("pdf"):
+                            bill.add_document_link(
+                                doc_data["shortDesc"],
+                                doc_url,
+                                media_type="application/pdf",
+                            )
+                        else:
+                            self.warning(
+                                f"Encountered unexpected document type for {doc_url}"
+                            )
 
         for subject in subjects:
             bill.add_subject(subject)
 
-        # TODO finish citations work
-        # for citation in citations:
-        #     bill.add_citation(citation)
-
         # Actions
         if "actionHistoryList" in data:
+            cmte_match_re = re.compile(r"(committee|comm|to rules)", re.IGNORECASE)
             for action_data in data["actionHistoryList"]:
-                categorizer_result = self.categorizer.categorize(
-                    action_data["description"]
+                # "owner" is who holds the bill after the action, so use
+                # actionClass for the acting chamber
+                actor = {"H": "lower", "S": "upper", "G": "executive"}.get(
+                    action_data["actionClass"], "legislature"
                 )
-                actor = "legislature"
-                if action_data["owner"] == "Legislative Research and General Counsel":
-                    actor = "legislature"
-                elif "governor" in action_data["owner"].lower():
-                    actor = "executive"
-                elif "clerk of the house" in action_data["owner"].lower():
-                    actor = "lower"
-                elif "clerk of the senate" in action_data["owner"].lower():
-                    actor = "upper"
-                elif action_data["owner"].startswith("Senate"):
-                    actor = "upper"
-                elif action_data["owner"].startswith("House"):
-                    actor = "lower"
-                else:
-                    self.warning(
-                        f"Found unexpected actor {action_data['owner']} at {api_url}"
-                    )
+                categorizer_result = self.categorizer.categorize(
+                    re.sub(r"^(House|Senate|LFA)/ ", "", action_data["description"])
+                )
 
                 if ":" in action_data["actionDate"]:
                     date = parser.parse(action_data["actionDate"])
@@ -325,12 +354,54 @@ class UTBillScraper(Scraper, LXMLMixin):
                     ).date()
                     date = date.strftime("%Y-%m-%d")
 
-                bill.add_action(
+                # In cases where action is a committee referral, include "owner" in description
+                # because the "owner" data point contains the committee name
+                # this provides important context to the action
+                committee = None
+                action_owner = action_data["owner"]
+                if re.search(cmte_match_re, action_data["description"]):
+                    description = f"{action_data['description']} [{action_owner}]"
+                    match = re.search(
+                        r"(?:Senate|House) (.+) (?:\bCommittee)",
+                        action_owner,
+                        flags=re.IGNORECASE,
+                    )
+                    if match:
+                        committee = match.group(1).strip()
+                else:
+                    description = action_data["description"]
+
+                action_instance = bill.add_action(
                     date=date,
-                    description=action_data["description"],
+                    description=description,
                     classification=categorizer_result["classification"],
                     chamber=actor,
                 )
+
+                if committee:
+                    action_instance.add_related_entity(
+                        committee, entity_type="organization"
+                    )
+
+                # Recorded votes (voiceVote=="1" are voice votes with no individual records)
+                if action_data.get("voteID") and action_data.get("voiceVote") == "0":
+                    vote_chamber = (
+                        "lower" if action_data["voteHouse"] == "H" else "upper"
+                    )
+                    vote_url = (
+                        f"https://le.utah.gov/DynaBill/svotes.jsp"
+                        f"?sessionid={session_slug}"
+                        f"&voteid={action_data['voteID']}"
+                        f"&house={action_data['voteHouse']}"
+                    )
+                    yield from self.parse_html_vote(
+                        bill,
+                        vote_chamber,
+                        date,
+                        action_data["description"],
+                        vote_url,
+                        f"{action_data['voteID']}-{action_data['voteHouse']}",
+                    )
 
     def parse_status(self, bill, status_table, chamber):
         page = status_table
@@ -449,20 +520,30 @@ class UTBillScraper(Scraper, LXMLMixin):
 
     def parse_html_vote(self, bill, actor, date, motion, url, uniqid):
         try:
-            page = self.get(url).text
+            page_text = self.get(url, verify=False, headers=headers).text
         except scrapelib.HTTPError:
             self.warning("A vote page not found for bill {}".format(bill.identifier))
             return
         try:
-            page = lxml.html.fromstring(page)
+            page = lxml.html.fromstring(page_text)
         except ParserError:
             self.logger.warning(f"Could not parse HTML vote page {url}")
 
         page.make_links_absolute(url)
-        descr = page.xpath("//b")[0].text_content()
-        if descr == "":
-            # New page method
-            descr = page.xpath("//center")[0].text
+        descr = page.xpath("//b")
+        if len(descr) > 0:
+            descr = descr[0].text_content()
+        else:
+            # Try new page method
+            descr = page.xpath("//center")
+            if len(descr) > 0:
+                descr = descr[0].text
+
+        if len(descr) < 1:
+            # neither element is present, might have an unexpected page response
+            raise Exception(
+                f"Unexpected vote page content at {url}, truncated content {page_text[:500]}"
+            )
 
         if "on voice vote" in descr:
             return
@@ -486,11 +567,14 @@ class UTBillScraper(Scraper, LXMLMixin):
             self.warning(descr)
             raise NotImplementedError("Can't see if we passed or failed")
 
-        headings = page.xpath("//b")[1:]
+        # The "Yeas" heading uses <b><center><font ...> which lxml normalizes by
+        # promoting <center> out of <b>, leaving the <b> empty. Select the size=5
+        # Arial fonts directly — they appear in all three section headings.
+        headings = page.xpath('//font[@face="Arial"][@size="5"]')
         votes = page.xpath("//table")
         sets = zip(headings, votes)
         vdict = {}
-        for (typ, votes) in sets:
+        for typ, votes in sets:
             txt = typ.text_content()
             arr = [x.strip() for x in txt.split("-", 1)]
             if len(arr) != 2:
@@ -528,7 +612,7 @@ class UTBillScraper(Scraper, LXMLMixin):
         yield vote
 
     def parse_vote(self, bill, actor, date, motion, url, uniqid):
-        page = self.get(url).text
+        page = self.get(url, verify=False, headers=headers).text
         bill.add_source(url)
         vote_re = re.compile(
             r"YEAS -?\s?(\d+)(.*)NAYS -?\s?(\d+)"

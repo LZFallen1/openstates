@@ -123,6 +123,14 @@ class Connecticut(State):
             "name": "2025 Regular Session",
             "start_date": "2025-01-08",
             "end_date": "2025-06-04",
+            "active": False,
+        },
+        {
+            "_scraped_name": "2026",
+            "identifier": "2026",
+            "name": "2026 Regular Session",
+            "start_date": "2026-02-04",
+            "end_date": "2026-05-06",
             "active": True,
         },
     ]

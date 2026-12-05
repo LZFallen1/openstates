@@ -16,6 +16,9 @@ SESSION_IDS = {
     "2023": "68",
     "2024": "69",
     "2025": "70",
+    "2025s": "173",
+    "2026": "71",
+    "2027": "174",
 }
 _CHAMBER_MAP = {
     "H": "lower",
@@ -45,7 +48,7 @@ class SDBillScraper(Scraper, LXMLMixin):
                 raise EmptyScrape
 
             for item in data:
-                bill_id = f'{item["BillType"]} {item["BillNumberOnly"]}'
+                bill_id = f"{item['BillType']} {item['BillNumberOnly']}"
                 title = item["Title"]
                 link = f"https://sdlegislature.gov/Session/Bill/{item['BillId']}"
                 api_link = f"https://sdlegislature.gov/api/Bills/{item['BillId']}"
@@ -180,10 +183,10 @@ class SDBillScraper(Scraper, LXMLMixin):
                 or action_text == "Tabled"
                 or action["ShowCommitteeName"]
             ) and (action["ActionCommittee"] is not None):
-                full_action.insert(0, f'{action["ActionCommittee"]["Name"]}')
+                full_action.insert(0, f"{action['ActionCommittee']['Name']}")
 
             if action["ShowPassed"] or action["ShowFailed"]:
-                if action["ShowPassed"]:
+                if action["ShowPassed"] and action["Result"] != "F":
                     binary = ", Passed,"
                 else:
                     binary = ", Failed,"
@@ -191,7 +194,10 @@ class SDBillScraper(Scraper, LXMLMixin):
 
             if "referred to" in action_text.lower():
                 atypes.append("referral-committee")
-                if "AssignedCommittee" in full_action:
+                if (
+                    action_text.lower().endswith("referred to")
+                    and action["AssignedCommittee"]
+                ):
                     full_action.append(action["AssignedCommittee"]["FullName"])
 
             if "Veto override" in action_text:
@@ -213,12 +219,21 @@ class SDBillScraper(Scraper, LXMLMixin):
             if "signed by the governor" in action_text.lower():
                 atypes.append("executive-signature")
 
-            match = re.match("First read in (Senate|House)", action_text)
-            if match:
-                if match.group(1) == "Senate":
-                    actor = "upper"
-                else:
-                    actor = "lower"
+            committee = None
+            assigned_committee = action["AssignedCommittee"]
+            if assigned_committee and assigned_committee != "null":
+                match = re.search(
+                    r"(?:\bCommittee|\bSubcommittee)\s+on\s+(.+)",
+                    assigned_committee["Name"],
+                    flags=re.IGNORECASE,
+                )
+                if match:
+                    committee = match.group(1)
+
+            if action["ActionCommittee"]:
+                actor = {"H": "lower", "S": "upper"}.get(
+                    action["ActionCommittee"]["Body"], actor
+                )
 
             date_string = action["ActionDate"]
             date_match = re.match(r"\d{4}-\d{2}-\d{2}", date_string)
@@ -241,7 +256,9 @@ class SDBillScraper(Scraper, LXMLMixin):
                     f"https://sdlegislature.gov/api/Votes/{action['Vote']['VoteId']}"
                 )
                 if vote_link not in self.seen_votes:
-                    yield from self.scrape_vote(bill, date, vote_link)
+                    yield from self.scrape_vote(
+                        bill, date, vote_link, action["Amendment"], action["Result"]
+                    )
                     self.seen_votes.add(vote_link)
                 if action_text != "Certified uncontested, placed on consent":
                     vote_action = (
@@ -276,7 +293,13 @@ class SDBillScraper(Scraper, LXMLMixin):
                     full_action.append(f"Amendment {version_name}")
 
             description = " ".join(full_action)
-            bill.add_action(description, date, chamber=actor, classification=atypes)
+            action_instance = bill.add_action(
+                description, date, chamber=actor, classification=atypes
+            )
+            if committee:
+                action_instance.add_related_entity(
+                    committee, entity_type="organization"
+                )
 
     def add_bill_version(self, bill, version, api_id):
         date = version["DocumentDate"]
@@ -311,7 +334,7 @@ class SDBillScraper(Scraper, LXMLMixin):
         for version in versions:
             self.add_bill_version(bill, version, api_id)
 
-    def scrape_vote(self, bill, date, url):
+    def scrape_vote(self, bill, date, url, amendment=None, result=None):
         page = self.get(url).json()
 
         location = page["actionLog"]["FullName"]
@@ -337,7 +360,13 @@ class SDBillScraper(Scraper, LXMLMixin):
             excused_count = page["Excused"]
             absent_count = page["Absent"]
 
-            passed = yes_count > no_count
+            # Result reflects two-thirds thresholds (e.g. appropriations)
+            if result == "P":
+                passed = True
+            elif result in ("F", "D"):
+                passed = False
+            else:
+                passed = yes_count > no_count
 
             if motion.startswith("Do Pass"):
                 vtype = "passage"
@@ -348,6 +377,22 @@ class SDBillScraper(Scraper, LXMLMixin):
             #     vtype = "veto-override"
             else:
                 vtype = []
+
+            # SD sometimes records one roll call under two VoteIds (e.g. a motion
+            # restated in the minutes after a failed substitute motion), so skip
+            # a vote identical to one already seen on this bill
+            roll = sorted((p["UniqueName"], p["Vote1"]) for p in page["RollCalls"])
+            vote_key = (
+                bill.identifier,
+                date,
+                location,
+                motion,
+                str(amendment),
+                str(roll),
+            )
+            if vote_key in self.seen_votes:
+                return
+            self.seen_votes.add(vote_key)
 
             vote = VoteEvent(
                 chamber=chamber,

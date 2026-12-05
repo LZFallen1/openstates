@@ -16,6 +16,10 @@ def session_slug(session):
         return "22 Special"
     elif session == "2024S1":
         return "24 Special"
+    elif session == "2025S1":
+        return "25 Special"
+    elif session == "2025S2":
+        return "25 Special2"
     session_type = "Special" if "s" in session.lower() else "Regular"
     check_for_special_session_number = re.search(r"\d{2}S(\d)", session)
     if check_for_special_session_number is None:
@@ -25,28 +29,60 @@ def session_slug(session):
     )
 
 
+def url_session_slug(session):
+    specials = {"2025S1": "25s", "2025S2": "25s2"}
+    return specials.get(session, session[2:])
+
+
 class NMBillScraper(Scraper):
     def _init_mdb(self, session):
-        ftp_base = "ftp://www.nmlegis.gov/other/"
-        fname = "LegInfo{}".format(session[2:]).replace("S", "s")
+        # NM retired anonymous FTP. www.nmlegis.gov now resolves to AWS
+        # anycast addresses (3.33.166.71 / 13.248.161.41): a TCP connect to
+        # port 21 still SUCCEEDS at the accelerator edge and then hangs
+        # forever, because nothing is listening behind it. "Port 21 is open"
+        # is not evidence the service exists.
+        #
+        # The directory moved under the session tree, over HTTPS. NM's own
+        # Downloads page proves it: its "Downloads- FTP" menu item now links
+        # to https://www.nmlegis.gov/Sessions/<slug>/ and the old /other/
+        # returns 404 at the site root while /Sessions/<slug>/other/ serves
+        # the same LegInfo zips.
+        base = "https://www.nmlegis.gov/Sessions/{}/other/".format(
+            session_slug(session)
+        )
+        fname = "LegInfo{}".format(session[2:])
+        # The IIS HTTPS listing renders dates as "4/29/2026 12:26 PM" -
+        # M/D/YYYY, one space before AM/PM. The FTP listing this replaces
+        # used "04-29-26  12:26PM" - zero-padded, two spaces, no space before
+        # the meridiem. Reusing the old pattern silently matches nothing and
+        # raises "contains no matching files", which reads like the file is
+        # gone rather than like the format changed.
         fname_re = (
-            r"(\d{{2}}-\d{{2}}-\d{{2}}  \d{{2}}:\d{{2}}(?:A|P)M) .* "
-            "({fname}.*zip)".format(fname=fname)
+            r"(\d{{1,2}}/\d{{1,2}}/\d{{4}} +\d{{1,2}}:\d{{2}} ?(?:AM|PM)) +\d+ +"
+            "({fname}.*?zip)".format(fname=fname)
         )
 
         # use listing to get latest modified LegInfo zip
-        listing = self.get(ftp_base).text
+        listing = self.get(base).text
+        # The FTP listing was plain text; the IIS one wraps each name in an
+        # anchor. Strip tags so the size/name columns sit adjacent again.
+        listing = re.sub(r"<[^>]+>", " ", listing)
         matches = re.findall(fname_re, listing)
         matches = sorted(
             [
-                (datetime.strptime(date, "%m-%d-%y  %H:%M%p"), filename)
+                (
+                    datetime.strptime(
+                        re.sub(r"\s+", " ", date).strip(), "%m/%d/%Y %I:%M %p"
+                    ),
+                    filename,
+                )
                 for date, filename in matches
             ]
         )
         if not matches:
-            raise ValueError("{} contains no matching files.".format(ftp_base))
+            raise ValueError("{} contains no matching files.".format(base))
 
-        remote_file = ftp_base + matches[-1][1]
+        remote_file = base + matches[-1][1]
 
         # all of the data is in this Access DB, download & retrieve it
         # for specials, zip file is 21S2 but included mbd is 21s2
@@ -70,7 +106,7 @@ class NMBillScraper(Scraper):
             csvfile = csv.DictReader([line.decode("utf8") for line in pipe.readlines()])
             return csvfile
         except OSError:
-            self.warning("Failed to read mdb file. Have you installed " "'mdbtools' ?")
+            self.warning("Failed to read mdb file. Have you installed 'mdbtools' ?")
             raise
 
     def scrape(self, chamber=None, session=None):
@@ -147,8 +183,9 @@ class NMBillScraper(Scraper):
                 }
             )
 
+            session_year = url_session_slug(session)
             bill.add_source(
-                "http://www.nmlegis.gov/Legislation/Legislation?chamber="
+                "https://www.nmlegis.gov/Legislation/Legislation?chamber="
                 "{Chamber}&legType={LegType}&legNo={LegNo}"
                 "&year={SessionYear}".format(**data)
             )
@@ -190,10 +227,10 @@ class NMBillScraper(Scraper):
         """check for documents that reside in their own directory"""
 
         s_slug = session_slug(session)
-        firs_url = "http://www.nmlegis.gov/Sessions/{}/firs/".format(s_slug)
-        lesc_url = "http://www.nmlegis.gov/Sessions/{}/LESCAnalysis/".format(s_slug)
-        final_url = "http://www.nmlegis.gov/Sessions/{}/final/".format(s_slug)
-        amd_url = "http://www.nmlegis.gov/Sessions/{}/Amendments_In_Context/".format(
+        firs_url = "https://www.nmlegis.gov/Sessions/{}/firs/".format(s_slug)
+        lesc_url = "https://www.nmlegis.gov/Sessions/{}/LESCAnalysis/".format(s_slug)
+        final_url = "https://www.nmlegis.gov/Sessions/{}/final/".format(s_slug)
+        amd_url = "https://www.nmlegis.gov/Sessions/{}/Amendments_In_Context/".format(
             s_slug
         )
 
@@ -463,7 +500,7 @@ class NMBillScraper(Scraper):
                     if action_code == row["ActionCode"]:
                         self.warning(row)
                         self.warning(
-                            "look up at http://www.nmlegis.gov/Legislation/Action_Abbreviations"
+                            "look up at https://www.nmlegis.gov/Legislation/Action_Abbreviations"
                         )
                 raise
 
@@ -495,7 +532,7 @@ class NMBillScraper(Scraper):
         if chamber_name is None:
             chamber_name = "house" if chamber == "lower" else "senate"
 
-        doc_path = "http://www.nmlegis.gov/Sessions/{}/{}/{}/".format(
+        doc_path = "https://www.nmlegis.gov/Sessions/{}/{}/{}/".format(
             session_path, doc_type, chamber_name
         )
 
@@ -514,13 +551,9 @@ class NMBillScraper(Scraper):
             # Delete any errant words found following the file name
             fname = fname.split(" ")[0]
 
-            # skip PDFs for now -- everything but votes have HTML versions
-            if fname.endswith("pdf") and "VOTE" not in fname:
-                continue
-
             match = re.match(r"([A-Z]+)0*(\d{1,4})([^.]*)", fname.upper())
             if match is None:
-                self.warning("No match, skipping")
+                self.warning(f"No match, skipping {fname.upper()}")
                 continue
 
             bill_type, bill_num, suffix = match.groups()

@@ -1,4 +1,6 @@
 import datetime
+import os
+
 import lxml
 import pytz
 import re
@@ -56,9 +58,11 @@ class USBillScraper(Scraper):
         "Cloture on the Motion to Proceed Rejected": "fail",
         "Cloture on the Motion to Proceed Agreed to": "pass",
         "Concurrent Resolution Agreed to": "pass",
+        "Concurrent Resolution Rejected": "fail",
         "Conference Report Agreed to": "pass",
         "Amendment Rejected": "fail",
         "Decision of Chair Sustained": "pass",
+        "Decision of Chair Not Sustained": "fail",
         "Motion Agreed to": "pass",
         "Motion for Attendance Agreed to": "pass",
         "Motion to Discharge Agreed to": "pass",
@@ -96,7 +100,7 @@ class USBillScraper(Scraper):
     # to scrape everything UPDATED after a given date/time, start="2020-01-01 22:01:01"
     def scrape(self, chamber=None, session=None, start=None, hearings=True):
         if start:
-            start = datetime.datetime.strptime(start, "%Y-%m-%d %H:%I:%S")
+            start = datetime.datetime.strptime(start, "%Y-%m-%d %H:%M:%S")
         else:
             start = datetime.datetime(1980, 1, 1, 0, 0, 1)
 
@@ -118,7 +122,7 @@ class USBillScraper(Scraper):
         root = ET.fromstring(sitemaps)
 
         # if you want to test a bill:
-        # yield from self.parse_bill('https://www.govinfo.gov/bulkdata/BILLSTATUS/119/hr/BILLSTATUS-119hr152.xml')
+        # yield from self.parse_bill('https://www.govinfo.gov/bulkdata/BILLSTATUS/119/hr/BILLSTATUS-119hr1968.xml')
 
         for link in root.findall("us:sitemap/us:loc", self.ns):
             # split by /, then check that "116s" matches the chamber
@@ -191,14 +195,18 @@ class USBillScraper(Scraper):
             self.scrape_titles(bill, xml)
             self.scrape_versions(bill, xml)
 
-            for vote in self.scrape_votes(bill, xml):
-                yield vote
         except Exception as e:
             self.warning(f"Error parsing bill {bill_id}: {e}")
             self.error(
                 f"XML content: {ET.tostring(xml, encoding='unicode', method='xml')}"
             )
             raise e
+
+        try:
+            for vote in self.scrape_votes(bill, xml):
+                yield vote
+        except Exception as e:
+            self.warning(f"Error parsing votes for bill {bill_id}: {e}")
 
         xml_url = f"https://www.govinfo.gov/bulkdata/BILLSTATUS/{session}/{bill_type.lower()}/BILLSTATUS-{session}{bill_type.lower()}{bill_num}.xml"
         bill.add_source(xml_url)
@@ -315,6 +323,13 @@ class USBillScraper(Scraper):
 
         # list for deduping
         actions = []
+        # BILLSTATUS lists a bill's actions newest first, including the steps within one day.
+        # The dedupe below runs in the feed's order, so it keeps the same copy of a repeated
+        # action as before; the kept actions are then added oldest first (a plain reverse, not a
+        # date sort: House steps carry a time, Senate steps only a date). Without this, a day's
+        # first step is stored last and becomes the bill's latest action, e.g. HR 1 (119th)
+        # ended on "Signed by President." instead of "Became Public Law No: 119-21."
+        kept = []
         for row in xml.findall("bill/actions/item"):
             action_text = self.get_xpath(row, "text")
             if action_text not in actions:
@@ -367,13 +382,16 @@ class USBillScraper(Scraper):
                 if not action_text:
                     action_text = "No action text provided by the source"
 
-                bill.add_action(
-                    action_text,
-                    action_date,
-                    chamber=actor,
-                    classification=classification,
-                )
+                kept.append((action_text, action_date, actor, classification))
                 actions.append(action_text)
+
+        for action_text, action_date, actor, classification in reversed(kept):
+            bill.add_action(
+                action_text,
+                action_date,
+                chamber=actor,
+                classification=classification,
+            )
 
     # Hearing By
     def scrape_hearing_by(self, bill, xml, url):
@@ -440,20 +458,31 @@ class USBillScraper(Scraper):
             )
 
         # ex: https://rules.house.gov/bill/116/hr-3884
-        if chamber == "lower":
-            rules_url = (
-                f"https://rules.house.gov/bill/{session}/{bill_id.replace(' ', '-')}"
+        # Most House measures have no Rules page and 404. Those that do are on a
+        # House/Union Calendar or have a Rules Committee action.
+        rules_hint = re.compile(
+            r"Rules Committee|Committee on Rules|rule H\. ?Res|"
+            r"Placed on the (Union|House) Calendar",
+            re.I,
+        )
+        if chamber == "lower" and (
+            any(rules_hint.search(t.text or "") for t in xml.iter("text"))
+            or any(c.text == "hsru00" for c in xml.iter("systemCode"))
+        ):
+            # the site's slugs are hr-, h-res-, hj-res- and h-con-res-
+            bill_type, bill_num = bill_id.split()
+            slug = {"HRES": "h-res", "HJRES": "hj-res", "HCONRES": "h-con-res"}.get(
+                bill_type, bill_type.lower()
             )
-            # FYI: this request may be inefficient, because many bills do not have a page at the generated URL
-            # so we may be making a lot of requests that just go to 404
-            # additionally, the server occasionally returns 403, and that triggers a backoff/retry which wastes minutes
+            rules_url = f"https://rules.house.gov/bill/{session}/{slug}-{bill_num}"
+            # the server occasionally returns 403, and that triggers a backoff/retry which wastes minutes
             # accordingly, we use requests directly and avoid retries
             try:
-                page = lxml.html.fromstring(requests.get(rules_url).content)
+                page = lxml.html.fromstring(
+                    requests.get(rules_url, timeout=self.timeout).content
+                )
                 page.make_links_absolute(rules_url)
-                for row in page.xpath(
-                    '//article[contains(@class, "field-name-field-amendment-table")]/div/div/table/tr'
-                ):
+                for row in page.xpath('//article[@id="amendments"]//tbody/tr'):
                     if row.xpath("td[3]/a"):
                         amdt_num = row.xpath("td[1]/text()")[0].strip()
                         amdt_sponsor = row.xpath("td[3]/a/text()")[0].strip()
@@ -470,8 +499,8 @@ class USBillScraper(Scraper):
             except (requests.exceptions.HTTPError, lxml.etree.XMLSyntaxError):
                 # Not every bill has a rules committee page
                 return
-            except requests.exceptions.ProxyError:
-                self.warning(f"ProxyError exception was swallowed for {rules_url}")
+            except requests.exceptions.RequestException as e:
+                self.warning(f"Skipping {rules_url}: {e}")
                 return
 
     # CBO cost estimates
@@ -642,13 +671,25 @@ class USBillScraper(Scraper):
             # USA roll call requests sometimes fail for a long time, and the wait on retries
             # piles up very quickly, causing the whole scrape to be over 24 hours
             # so, we use requests library directly to avoid long retries cycle
+            vote_xml = None
             try:
-                content = requests.get(url).content
+                # Nov 2025 update: roll call endpoint seems to deny a lot of cloud traffic
+                # Adding support for proxy for this request specifically
+                if os.environ.get("HTTPS_PROXY_SELECTIVE"):
+                    proxies = {
+                        "https": os.environ.get("HTTPS_PROXY_SELECTIVE"),
+                        "http": os.environ.get("HTTP_PROXY_SELECTIVE"),
+                    }
+                    content = requests.get(
+                        url, proxies=proxies, verify=False, timeout=self.timeout
+                    ).content
+                else:
+                    content = requests.get(url, timeout=self.timeout).content
 
                 if "You don't have permission to access" in content.decode():
                     # sometimes clerk.house.gov serves an error page, but doesn't send a 403 header
                     self.info(f"Error fetching {url}, skipping")
-                    return
+                    continue
                 vote_xml = lxml.html.fromstring(content)
                 if chamber.lower() == "senate":
                     vote = self.scrape_senate_votes(vote_xml, url)
@@ -657,12 +698,16 @@ class USBillScraper(Scraper):
                 yield vote
             except (requests.exceptions.HTTPError, lxml.etree.XMLSyntaxError):
                 self.info(f"Error fetching {url}, skipping (used requests, no retries)")
-                return
+                continue
+            except requests.exceptions.Timeout:
+                self.warning(f"Timed out fetching {url}, skipping")
+                continue
             except Exception as e:
                 self.warning(f"Error parsing vote at {url}: {e}")
-                self.error(
-                    f"XML content: {ET.tostring(vote_xml, encoding='unicode', method='xml')}"
-                )
+                if vote_xml:
+                    self.error(
+                        f"XML content: {ET.tostring(vote_xml, encoding='unicode', method='xml')}"
+                    )
                 raise e
 
     def scrape_senate_votes(self, page, url):
@@ -673,7 +718,7 @@ class USBillScraper(Scraper):
         vote_date = page.xpath("//roll_call_vote/vote_date/text()")[0].strip()
 
         when = self._TZ.localize(
-            datetime.datetime.strptime(vote_date, "%B %d, %Y, %H:%M %p")
+            datetime.datetime.strptime(vote_date, "%B %d, %Y, %I:%M %p")
         )
 
         session = page.xpath("//roll_call_vote/congress/text()")[0]
@@ -774,7 +819,7 @@ class USBillScraper(Scraper):
 
         bill_id = page.xpath("//rollcall-vote/vote-metadata/legis-num/text()")[0]
         # for some reason these are "H R 123" which nobody uses, so fix to "HR 123"
-        bill_id = re.sub(r"([A-Z])\s([A-Z])", r"\1\2", bill_id)
+        bill_id = re.sub(r"(?<=[A-Z])\s+(?=[A-Z])", "", bill_id)
 
         roll_call = page.xpath("//rollcall-vote/vote-metadata/rollcall-num/text()")[0]
 

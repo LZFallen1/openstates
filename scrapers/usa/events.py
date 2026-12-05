@@ -20,6 +20,7 @@ class USEventScraper(Scraper, LXMLMixin):
     media_types = {
         "PDF": "application/pdf",
         "XML": "application/xml",
+        "Formatted XML": "application/xml",
     }
 
     hearing_document_types = {
@@ -176,12 +177,10 @@ class USEventScraper(Scraper, LXMLMixin):
 
             event.add_source("https://www.senate.gov/committees/hearings_meetings.htm")
 
-            if event_date.date() > datetime.date(
-                2025, 1, 3
-            ) and event_date.date() < datetime.date(2027, 1, 3):
-                congress_num = 119
-            else:
-                self.error("Code a congress number here.")
+            # a new Congress starts on January 3 of each odd year
+            congress_num = (
+                (event_date - datetime.timedelta(days=2)).year - 1789
+            ) // 2 + 1
 
             self.congress_gov_api(
                 congress_num, "senate", event, row.xpath("string(identifier)")
@@ -342,7 +341,7 @@ class USEventScraper(Scraper, LXMLMixin):
         if os.environ.get("CONGRESS_GOV_API_KEY", None):
             url = f"https://api.congress.gov/v3/committee-meeting/{congress_num}/{chamber}/{congress_gov_id}"
             # using params instead of ? in the url to avoid logging api keys
-            params = {"api_key": os.environ["CONGRESS_GOV_API_KEY"]}
+            params = {"api_key": os.environ["CONGRESS_GOV_API_KEY"], "format": "json"}
 
             try:
                 data = self.get(url, params=params).json()

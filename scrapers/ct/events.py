@@ -5,14 +5,11 @@ from openstates.scrape import Scraper, Event
 
 import pytz
 
-from .utils import open_csv
+from .utils import fetch_csv
 
 
 from spatula import PdfPage, URL
 import re
-
-# Events before the session year will be skipped
-SESSION_YEAR = 2023
 
 
 bill_re = re.compile(r"(SJ|HJ|HB|HR|SB|SR)\s{0,10}0*(\d+)")
@@ -42,20 +39,30 @@ class CTEventScraper(Scraper):
         super(CTEventScraper, self).__init__(*args, **kwargs)
 
     def scrape(self):
+        # Add a committee code in this array to just test a specific code
+        only_do_these_codes = []
         for code, name in self.get_comm_codes():
-            yield from self.scrape_committee_events(code, name)
+            if len(only_do_these_codes) == 0 or code in only_do_these_codes:
+                yield from self.scrape_committee_events(code, name)
 
     def scrape_committee_events(self, code, name):
         events_url = (
-            "http://www.cga.ct.gov/basin/fullcalendar/commevents.php?"
-            f"comm_code={code}"
+            f"http://www.cga.ct.gov/basin/fullcalendar/commevents.php?comm_code={code}"
         )
         event_objects = set()
         events_data = self.get(events_url, verify=False).text
 
         if not events_data:
-            self.info(f"No events from {code}")
-            return
+            # commevents.php returns an empty body for some committees (e.g. FIN).
+            # The site's calendar API returns the same JSON format for them.
+            events_url = (
+                f"https://www.cga.ct.gov/basin/api/v1/calendar-events/?comm_code={code}"
+            )
+            self.info(f"No events from {code} from normal source, trying {events_url}")
+            events_data = self.get(events_url, verify=False).text
+            if not events_data:
+                self.info(f"No events from {code}")
+                return
         events = json.loads(events_data)
 
         DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -72,8 +79,8 @@ class CTEventScraper(Scraper):
                 continue
             when = datetime.datetime.strptime(info["start"], DATETIME_FORMAT)
 
-            # Check to make sure event is for current session
-            if when.year < SESSION_YEAR:
+            # Sessions are annual; older events were emitted by earlier runs
+            if when.year < datetime.date.today().year:
                 continue
 
             event_name = f"{name}#{info['title']}#{when}"
@@ -98,13 +105,17 @@ class CTEventScraper(Scraper):
             agenda_url = info["url"]
             if agenda_url:
                 full_url = f"https://www.cga.ct.gov{agenda_url}"
-                for bill in Agenda(source=URL(full_url, verify=False)).do_scrape():
+                agenda = Agenda(source=URL(full_url, verify=False))
+                for bill in agenda.do_scrape(scraper=self):
                     event.add_bill(bill)
 
             yield event
 
     def get_comm_codes(self):
         url = "ftp://ftp.cga.ct.gov/pub/data/committee.csv"
-        page = self.get(url)
-        page = open_csv(page)
+        page = fetch_csv(
+            self,
+            url,
+            expected_fields=["comm_code", "comm_name"],
+        )
         return [(row["comm_code"].strip(), row["comm_name"].strip()) for row in page]

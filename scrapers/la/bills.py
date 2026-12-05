@@ -49,6 +49,7 @@ class LABillScraper(Scraper, LXMLMixin):
         "2024s2": "242ES",
         "2024s3": "243ES",  # this is a guess, actual session bills list page not up yet
         "2025": "25RS",
+        "2026": "26RS",
     }
 
     _start_year = ""
@@ -59,8 +60,7 @@ class LABillScraper(Scraper, LXMLMixin):
 
     def _get_bill_abbreviations(self, session_id):
         page = self.lxmlize(
-            "https://www.legis.la.gov/legis/BillSearch.aspx?"
-            "sid={}".format(session_id)
+            "https://www.legis.la.gov/legis/BillSearch.aspx?sid={}".format(session_id)
         )
 
         if page.xpath("//span[contains(@id,'PageContent_labelNoBills')]"):
@@ -126,16 +126,38 @@ class LABillScraper(Scraper, LXMLMixin):
             return []
 
     def scrape(self, chamber=None, session=None):
+        session_id = None
         # LA doesn't provide the year in action dates,
         # so assume it's the year of the active session
         for i in self.jurisdiction.legislative_sessions:
             if i["identifier"] == session:
                 self.start_year = i["start_date"][0:4]
+                if "extras" in i and "session_id" in i["extras"]:
+                    session_id = i["extras"]["session_id"]
+                # Floor rolls list the presiding officers by title, not by name
+                self.presiding_officers = {
+                    "Mr. President": i.get("extras", {}).get("senate_president"),
+                    "Mr. Speaker": i.get("extras", {}).get("house_speaker"),
+                }
+                for title, officer in self.presiding_officers.items():
+                    if not officer:
+                        self.warning(
+                            f"No name for {title} in {session} session extras; "
+                            "roll calls will list the title"
+                        )
 
         chambers = [chamber] if chamber else ["upper", "lower"]
-        session_id = self._session_ids[session]
+
+        if not session_id:
+            session_id = self._session_ids[session]
         # Scan bill abbreviation list if necessary.
         self._bill_abbreviations = self._get_bill_abbreviations(session_id)
+
+        # If you want to test scrape a specific bill.
+        # yield from self.scrape_bill_page(
+        #     "lower", session, "https://www.legis.la.gov/Legis/BillInfo.aspx?i=250628", "HB"
+        # )
+
         # there are duplicates we need to skip
         seen_bill_urls = set()
         for chamber in chambers:
@@ -196,7 +218,7 @@ class LABillScraper(Scraper, LXMLMixin):
         else:
             type = []
 
-        (fd, temp_path) = tempfile.mkstemp()
+        fd, temp_path = tempfile.mkstemp()
         self.urlretrieve(url, temp_path)
 
         html = self.pdf_to_lxml(temp_path)
@@ -226,6 +248,7 @@ class LABillScraper(Scraper, LXMLMixin):
             elif line in ("Total", "--"):
                 vote_type = None
             elif vote_type:
+                line = self.presiding_officers.get(line) or line
                 if vote_type == "yes":
                     d["yes"].append(line)
                 elif vote_type == "no":
@@ -269,17 +292,43 @@ class LABillScraper(Scraper, LXMLMixin):
                 page.xpath("//a[contains(text(), '%s')]" % (x))[0].attrib["href"]
             )
 
-        authors = [x.text for x in sbp("Authors")]
+        def menu_links(label):
+            # The bill page's documents menu has the same links as the
+            # BillDocs.aspx subpages, but at most 20 per category (then a link
+            # to the subpage), and with commas stripped from document names
+            # (author names keep theirs).
+            for td in page.xpath(
+                "//td[starts-with(@id, 'ctl00_PageBody_MenuDocumentsn')]"
+            ):
+                if td.text_content().strip() == label:
+                    return page.xpath("//div[@id='%sItems']//a" % td.get("id"))
+            return []
+
+        author_links = menu_links("Authors")
+        if any("BillDocs.aspx" in a.get("href", "") for a in author_links):
+            author_links = sbp("Authors")
+        authors = [re.sub(r" \(primary\)$", "", x.text) for x in author_links]
 
         try:
             digests = sbp("Digests")
         except IndexError:
             digests = []
 
-        try:
-            versions = sbp("Text")
-        except IndexError:
-            versions = []
+        # Text version names come from a fixed set with no commas, so the
+        # menu has them as the subpage does; anything else falls back to it
+        versions = menu_links("Text")
+        if not versions or not all(
+            re.match(
+                r"[A-Z]+\d+ (Original|Engrossed|Reengrossed|Re-Reengrossed"
+                r"|Enrolled|Act ?\d*)$",
+                a.text or "",
+            )
+            for a in versions
+        ):
+            try:
+                versions = sbp("Text")
+            except IndexError:
+                versions = []
 
         try:
             amendments = sbp("Amendments")
@@ -288,10 +337,6 @@ class LABillScraper(Scraper, LXMLMixin):
 
         title = page.xpath("//span[@id='ctl00_PageBody_LabelShortTitle']/text()")[0]
         title = title.replace("\u00a0\u00a0", " ")
-        these_actions = page.xpath(
-            "//div[@id='ctl00_PageBody_PanelBillInfo']/"
-            "/table[@style='font-size:small']/tr"
-        )
 
         bill_id = page.xpath("//span[@id='ctl00_PageBody_LabelBillID']/text()")[0]
 
@@ -332,19 +377,22 @@ class LABillScraper(Scraper, LXMLMixin):
             if "href" in amendment.attrib:
                 bill.add_version_link(
                     note=amendment.text,
+                    classification="amendment",
                     url=amendment.attrib["href"],
                     media_type="application/pdf",
                 )
 
-        try:
+        # Vote names keep their commas only on the votes subpage, so fetch it,
+        # but only when the menu lists floor votes (or more than it shows)
+        if any(
+            re.search("ViewDocument|BillDocs", a.get("href", ""))
+            for a in menu_links("Votes")
+        ):
             votes_link = page.xpath("//a[text() = 'Votes']")[0]
             yield from self.scrape_votes(bill, votes_link.attrib["href"])
-        except IndexError:
-            # Some bills don't have any votes
-            pass
 
-        for action in these_actions:
-            date, chamber, page, text = [x.text for x in action.xpath(".//td")]
+        for action in page.xpath("//table[.//th[contains(text(),'Journal')]]//tr")[1:]:
+            date, chamber, page, text, *_ = [x.text for x in action.xpath(".//td")]
             # Session is April -> June. Prefiles look like they're in
             # January at earliest.
             date += "/{}".format(self.start_year)

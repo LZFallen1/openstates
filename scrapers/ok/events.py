@@ -40,13 +40,15 @@ class Agenda(PdfPage):
 
 class OKEventScraper(Scraper):
     _tz = pytz.timezone("CST6CDT")
-    session = requests.Session()
 
     # usage:
-    # poetry run os-update ne \
+    # uv run os-update ne \
     # events --scrape start=2022-02-01 end=2022-03-02
     def scrape(self, start=None, end=None):
-        yield from self.scrape_senate()
+        found = False
+        for event in self.scrape_senate():
+            found = True
+            yield event
 
         if start is None:
             delta = datetime.timedelta(days=90)
@@ -56,17 +58,21 @@ class OKEventScraper(Scraper):
             end = datetime.date.today() + delta
             end = end.isoformat()
 
-        yield from self.scrape_page(start, end)
+        for event in self.scrape_page(start, end):
+            found = True
+            yield event
+
+        if not found:
+            raise EmptyScrape
 
     def scrape_senate(self):
         # url = "https://oksenate.gov/committee-meetings"
         url = "https://accessible.oksenate.gov/committee-meetings"
-        page = self.get(url).content
+        page = self.get(url, verify=False).content
         page = lxml.html.fromstring(page)
         page.make_links_absolute(url)
 
         for row in page.xpath("//div[contains(@class,'bTiles__items')]/span"):
-
             if row.xpath(
                 "//p[contains(text(), 'There are currently no live Committee Meetings in progress')]"
             ):
@@ -82,10 +88,15 @@ class OKEventScraper(Scraper):
             yield from self.scrape_senate_event(event_url)
 
     def scrape_senate_event(self, url):
-        page = lxml.html.fromstring(self.get(url).content)
+        page = lxml.html.fromstring(self.get(url, verify=False).content)
         page.make_links_absolute(url)
 
-        title = page.xpath("//span[contains(@class,'field--name-title')]/text()")[0]
+        title_nodes = page.xpath("//span[contains(@class,'field--name-title')]/text()")
+        if not title_nodes or not title_nodes[0].strip():
+            self.warning(f"Skipping senate event with no title: {url}")
+            return
+        title = title_nodes[0]
+
         try:
             location = page.xpath(
                 "//a[contains(@class,'events_custom_timetable')]/text()"
@@ -93,18 +104,28 @@ class OKEventScraper(Scraper):
         except IndexError:
             location = "Senate"
 
+        # cancelled meetings are titled like "Agriculture and Wildlife C A N C E L L E D"
+        status = "confirmed"
+        cancelled_re = r"\bC\s?A\s?N\s?C\s?E\s?L\s?(L\s?)?E\s?D\b"
+        if re.search(cancelled_re, title, flags=re.I):
+            status = "cancelled"
+            title = re.sub(cancelled_re, "", title, flags=re.I)
+
         title = f"Senate {title}"
         title = re.sub(r"(2ND|3RD|4TH)* REVISED", "", title).strip()
 
         if location.lower()[0:4] == "room":
             location = f"2300 N Lincoln Blvd., Oklahoma City, OK 73105 {location}"
 
-        when = page.xpath(
+        when_nodes = page.xpath(
             "//div[contains(@class,'pageIn__infoIt')]/strong/time/@datetime"
-        )[0]
-        when = dateutil.parser.parse(when)
+        )
+        if not when_nodes:
+            self.warning(f"Skipping senate event with no start datetime: {url}")
+            return
+        when = dateutil.parser.parse(when_nodes[0])
 
-        event = Event(title, when, location)
+        event = Event(title, when, location, status=status)
         for row in page.xpath("//article//ol/li"):
             item_text = row.xpath("string(.)").strip()
             if item_text:
@@ -135,16 +156,33 @@ class OKEventScraper(Scraper):
 
         headers = {"origin": "https://www.okhouse.gov", "user-agent": "openstates.org"}
 
-        page = requests.post(
-            url=url, data=json.dumps(post_data), headers=headers, allow_redirects=True
+        page = self.post(
+            url=url,
+            data=json.dumps(post_data),
+            headers=headers,
+            allow_redirects=True,
+            verify=False,
         ).content
         page = json.loads(page)
 
-        if offset == 0 and len(page["events"]["data"]) == 0:
-            raise EmptyScrape
-
         for row in page["events"]["data"]:
             meta = row["attributes"]
+
+            # Upstream API occasionally returns events with null/empty title or
+            # startDatetime. Without these we can't build a valid Event, and
+            # attempting to would crash the whole scrape (e.g. Event.__str__
+            # calls self.name.strip() during save, raising AttributeError when
+            # name is None). Skip such records and log a warning instead.
+            if not meta.get("title"):
+                self.warning(
+                    f"Skipping house event with no title (slug={meta.get('slug')!r})"
+                )
+                continue
+            if not meta.get("startDatetime"):
+                self.warning(
+                    f"Skipping house event {meta.get('title')!r} with no startDatetime"
+                )
+                continue
 
             status = "tentative"
 
@@ -160,7 +198,7 @@ class OKEventScraper(Scraper):
                         f"{location} 2300 N Lincoln Blvd, Oklahoma City, OK 73105"
                     )
             else:
-                meta["location"] = "See agenda"
+                location = "See agenda"
 
             when = dateutil.parser.parse(meta["startDatetime"])
 
@@ -180,7 +218,7 @@ class OKEventScraper(Scraper):
                     meta["committee"]["data"]["attributes"]["name"], note="host"
                 )
 
-            for link in meta["links"]:
+            for link in meta["links"] or []:
                 event.add_document(
                     link["label"], link["route"], media_type="application/pdf"
                 )
@@ -190,10 +228,21 @@ class OKEventScraper(Scraper):
                     == "http://webserver1.lsb.state.ok.us/2023-24HB/CMN-AGRI-20241207-01000000.pdf"
                 ):
                     continue
-                for bill in Agenda(source=URL(link["route"])).do_scrape():
-                    event.add_bill(bill)
+                try:
+                    for bill in Agenda(
+                        source=URL(link["route"], verify=False)
+                    ).do_scrape(scraper=self):
+                        event.add_bill(bill)
+                except requests.exceptions.TooManyRedirects:
+                    # Missing PDFs on webserver1.lsb.state.ok.us redirect in a
+                    # loop to the site's 404 page instead of returning HTTP 404.
+                    self.warning(
+                        f"Skipped missing agenda PDF (redirect loop): {link['route']}"
+                    )
 
-            for agenda in meta["agenda"]:
+            for agenda in meta["agenda"] or []:
+                if not agenda.get("info"):
+                    continue
                 agenda_text = lxml.html.fromstring(agenda["info"])
                 agenda_text = " ".join(agenda_text.xpath("//text()"))
                 event.add_agenda_item(agenda_text)

@@ -1,23 +1,35 @@
+import os
 import re
 import pytz
 import datetime as dt
-from collections import defaultdict
-
+from collections import Counter, defaultdict
+from scrapelib import HTTPError
 import lxml.html
 import lxml.etree
 from openstates.scrape import Scraper, Bill, VoteEvent
+from openstates.utils import convert_pdf
 
 from utils import LXMLMixin
 
-from .utils import clean_text, house_get_actor_from_action, senate_get_actor_from_action
+from .utils import (
+    ROLL_OPTIONS,
+    house_get_actor_from_action,
+    parse_journal_rolls,
+    senate_get_actor_from_action,
+    split_journal_pages,
+)
+from functools import lru_cache
 
 bill_types = {
     "HB ": "bill",
+    "HR ": "resolution",
     "HJR": "joint resolution",
     "HCR": "concurrent resolution",
     "SB ": "bill",
+    "SR ": "resolution",
     "SJR": "joint resolution",
     "SCR": "concurrent resolution",
+    "SRM": "resolution",
 }
 
 TIMEZONE = pytz.timezone("America/Chicago")
@@ -36,12 +48,24 @@ class MOBillScraper(Scraper, LXMLMixin):
     _subjects = defaultdict(list)
     _session_id = ""
 
+    @lru_cache(maxsize=512)
+    def normalize_sponsor_name(self, name: str) -> str:
+        # Strip whitespace and newlines
+        name = name.strip()
+        # Strip district number e.g. '(16)'
+        name = re.sub(r"\s*\(\d+\)", "", name)
+        # Convert 'Last, First' -> 'First Last'
+        if "," in name:
+            parts = name.split(",", 1)
+            name = f"{parts[1].strip()} {parts[0].strip()}"
+        return name.strip()
+
     def custom_header_func(self, url):
         return {"user-agent": "openstates.org"}
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        super(Scraper, self).__init__(header_func=self.custom_header_func)
+        self._header_func = self.custom_header_func
 
     def _get_action(self, actor, action):
         # Alright. This covers both chambers and everything else.
@@ -74,14 +98,12 @@ class MOBillScraper(Scraper, LXMLMixin):
         return categories or None
 
     def _get_session_code(self, session):
-        # R or S1
-        year = session[2:]
         if len(session) == 4:
-            return f"{year}1"
+            return f"{session[2:4]}1"
         elif "S1" in session:
-            return f"{year}3"
+            return f"{session[2:4]}3"
         elif "S2" in session:
-            return f"{year}4"
+            return f"{session[2:4]}4"
         else:
             raise UnrecognizedSessionType(session)
 
@@ -130,81 +152,91 @@ class MOBillScraper(Scraper, LXMLMixin):
         else:
             self.error("Unrecognized Session Type")
 
-    def _scrape_senate_subjects(self, session):
-        self.info("Collecting subject tags from upper house.")
+    def _scrape_senate_subjects(self, session: str):
+        self.info("Collecting subject tags from upper chamber")
 
-        subject_list_url = (
-            "https://www.senate.mo.gov/{}info/BTS_Web/"
-            "Keywords.aspx?SessionType={}".format(
-                session[2:4], self.session_type(session)
+        subject_list_url = f"https://www.senate.mo.gov/BillTracking/bills/keywords?year={session[:4]}&session={self.session_type(session)}"
+        page = self.lxmlize(subject_list_url)
+
+        for row in page.xpath(
+            "//div[contains(@class,'card') and contains(@class,'collapsed')]"
+        ):
+            subject = (
+                row.cssselect("div.card__header span.heading--label")[0]
+                .text_content()
+                .strip()
             )
+
+            for bill_id in row.xpath(".//a[contains(@href, 'BillInformation')]"):
+                bill_id = bill_id.text_content().strip()
+                self._subjects[bill_id].append(subject)
+
+    def _parse_senate_billpage(
+        self, bill_url, bill_identifier, bill_sponsor_link, year
+    ):
+        try:
+            bill_page = self.get(bill_url).content
+        except HTTPError:
+            self.error(f"500 Error, unable to fetch {bill_url}")
+            return
+
+        bill_page = lxml.html.fromstring(bill_page)
+
+        bill_id_and_meta_string = bill_page.xpath(
+            '//div[contains(@class, "detail-grid__item") and contains(string(.), "Title")]/div[1]'
+        )[0].text_content()
+        bill_title = bill_page.xpath(
+            '//div[contains(@class,"main-header-description")]'
+        )[0].text_content()
+
+        bill_desc = ""
+        summary_nodes = bill_page.xpath(
+            '//div[contains(@class,"card")][.//div[@aria-controls="billSummaryBody"]]//div[contains(@class,"text-content--preformatted")]'
         )
-        subject_page = self.lxmlize(subject_list_url)
 
-        # Create a list of all possible bill subjects.
-        subjects = self.get_nodes(subject_page, "//h3")
-
-        for subject in subjects:
-            subject_text = self.get_node(
-                subject, "./a[string-length(text()) > 0]/text()[normalize-space()]"
+        if summary_nodes:
+            bill_desc = summary_nodes[0].text_content().strip()
+        else:
+            # fallback: "No summary available" case
+            # example: SR 979 https://www.senate.mo.gov/BillTracking/Bills/BillInformation?year=2026&billid=15371923&handler=Amendments%27
+            fallback = bill_page.xpath(
+                '//div[contains(@class,"card")][.//div[@aria-controls="billSummaryBody"]]//div[contains(@class,"card__body")]//p/text()'
             )
-            subject_text = re.sub(r"([\s]*\([0-9]+\)$)", "", subject_text)
+            bill_desc = fallback[0].strip() if fallback else None
 
-            # Bills are in hidden spans after the subject labels.
-            bill_ids = subject.getnext().xpath("./b/a/text()[normalize-space()]")
+        bill_lr = bill_page.xpath(
+            '//div[contains(@class, "detail-grid__item") and contains(string(.), "LR Number")]/div[1]'
+        )[0].text_content()
 
-            for bill_id in bill_ids:
-                self._subjects[bill_id].append(subject_text)
-
-    def _parse_senate_billpage(self, bill_url, year):
-        bill_page = self.lxmlize(bill_url)
-
-        # get all the info needed to record the bill
-        # TODO probably still needs to be fixed
-        bill_id = bill_page.xpath('//*[@id="lblBillNum"]')[0].text_content()
-        bill_title = bill_page.xpath('//*[@id="lblBillTitle"]')[0].text_content()
-        bill_desc = bill_page.xpath('//*[@id="lblBriefDesc"]')[0].text_content()
-        # bill_lr = bill_page.xpath('//*[@id="lblLRNum"]')[0].text_content()
-
-        bill_type = "bill"
-        triplet = bill_id[:3]
-        if triplet in bill_types:
-            bill_type = bill_types[triplet]
-
-        subs = []
-        bid = bill_id.replace(" ", "")
-
-        if bid in self._subjects:
-            subs = self._subjects[bid]
+        bill_type = bill_types.get(bill_identifier[:3], "bill")
+        subs = self._subjects.get(bill_identifier, [])
+        bid = bill_id_and_meta_string.replace(" ", "")
 
         if bid == "XXXXXX":
             self.warning(f"Skipping Junk Bill {bid}")
             return
 
         bill = Bill(
-            bill_id,
-            title=bill_desc,
+            bill_identifier,
+            title=bill_title,
             chamber="upper",
             legislative_session=self._session_id,
             classification=bill_type,
         )
         bill.subject = subs
-        bill.add_abstract(bill_desc, note="abstract")
+
+        if bill_desc:
+            bill.add_abstract(bill_desc, note="abstract")
         bill.add_source(bill_url)
 
         if bill_title:
             bill.add_title(bill_title)
 
-        # Get the primary sponsor
-        try:
-            sponsor = bill_page.xpath('//a[@id="hlSponsor"]')[0]
-        except IndexError:
-            sponsor = bill_page.xpath('//span[@id="lSponsor"]')[0]
+        bill_sponsor = bill_page.xpath(
+            '//div[contains(@class, "detail-grid__item") and contains(string(.), "Sponsor")]/div[1]'
+        )[0].text_content()
 
-        bill_sponsor = sponsor.text_content()
-
-        bill_sponsor_link = sponsor.attrib.get("href")
-
+        bill_sponsor = self.normalize_sponsor_name(bill_sponsor)
         if "Senators" in bill_sponsor_link:
             chamber = "upper"
         else:
@@ -218,87 +250,71 @@ class MOBillScraper(Scraper, LXMLMixin):
             chamber=chamber,
         )
 
-        # cosponsors show up on their own page, if they exist
-        cosponsor_tag = bill_page.xpath('//a[@id="hlCoSponsors"]')
-        if len(cosponsor_tag) > 0 and cosponsor_tag[0].attrib.get("href"):
-            self._parse_senate_cosponsors(bill, cosponsor_tag[0].attrib["href"])
+        if bill_lr:
+            bill.extras["MO_BILL_LR"] = bill_lr
+
+        # MO Senate website lists Senate sponsors, so we assume chamber is upper
+        chamber = "upper"
+        co_spons = '//div[contains(@class, "detail-grid__item") and contains(string(.), "Co-Sponsors")]/div/span'
+        co_sponsors_elements = bill_page.xpath(co_spons)
+        if co_sponsors_elements:
+            for element in co_sponsors_elements:
+                name = element.text_content()
+                name = self.normalize_sponsor_name(name)
+                bill.add_sponsorship(
+                    name,
+                    entity_type="person",
+                    classification="cosponsor",
+                    primary=False,
+                    chamber=chamber,
+                )
 
         # get the actions
-        action_url = bill_page.xpath('//a[@id="hlAllActions"]')
-        if len(action_url) > 0 and action_url[0].xpath("@href"):
-            action_url = action_url[0].attrib["href"]
-            self._parse_senate_actions(bill, action_url)
+        actions_url = f"{bill_url}&handler=Actions"
+        self._parse_senate_actions(bill, actions_url)
 
-        # stored on a separate page
-        versions_url = bill_page.xpath('//a[@id="hlFullBillText"]')
-        if len(versions_url) > 0 and versions_url[0].attrib.get("href"):
-            self._parse_senate_bill_versions(bill, versions_url[0].attrib["href"])
+        versions_url = f"{bill_url}&handler=BillText"
+        self._parse_senate_bill_versions(bill, versions_url)
 
-        amendment_links = bill_page.xpath('//a[contains(@href,"ShowAmendment.asp")]')
-        for link in amendment_links:
-            link_text = link.xpath("string(.)").strip()
-            if not link_text:
-                link_text = "Missing description"
-            if "adopted" in link_text.lower():
-                link_url = link.xpath("@href")[0]
-                bill.add_version_link(
-                    link_text,
-                    link_url,
-                    media_type="application/pdf",
-                    on_duplicate="ignore",
-                    classification="amendment",
-                )
+        amdts_url = f"{bill_url}&handler=Amendments"
+        self._parse_senate_amends(bill, amdts_url)
 
         yield bill
 
-    def _parse_senate_bill_versions(self, bill, url):
-        bill.add_source(url)
-        versions_page = self.get(url).text
-        versions_page = lxml.html.fromstring(versions_page)
-        version_tags = versions_page.xpath("//li/font/a")
+    def _parse_senate_bill_versions(self, bill: Bill, url: str):
+        try:
+            page = self.get(url).content
+        except HTTPError:
+            self.error(f"500 Error, unable to fetch {url}")
+            return
+        page = lxml.html.fromstring(page)
 
-        # some pages are updated and use different structure
-        if not version_tags:
-            version_tags = versions_page.xpath("//tr/td/a")
-
-        for version_tag in version_tags:
-            description = version_tag.text_content().strip()
-            pdf_url = version_tag.attrib["href"]
-
-            # MO seems to have busted HTML: tag ends with forward slash making it incorrectly self-closed
-            # eg <a href='https://www.senate.mo.gov/25info/pdf-bill/intro/SB40.pdf'/>Introduced</a>
-            # so text_content() fails to work as expected. Content is in tail property
-            if description == "":
-                description = version_tag.tail.strip()
-
-            if description == "" and "intro" in pdf_url:
-                description = "Introduced"
-            elif not description:
-                description = "Missing description"
-
-            if pdf_url.endswith("pdf"):
+        for link in page.cssselect("div.link-card-stack a"):
+            link_url = link.xpath("@href")[0]
+            link_text = link.text_content().strip()
+            if link_url.endswith("pdf"):
                 mimetype = "application/pdf"
             else:
                 mimetype = None
             bill.add_version_link(
-                description,
-                pdf_url,
+                link_text,
+                link_url,
                 media_type=mimetype,
                 on_duplicate="ignore",
             )
 
-    def _parse_senate_actions(self, bill, url):
-        bill.add_source(url)
-        actions_page = self.get(url).text
-        actions_page = lxml.html.fromstring(actions_page)
-        bigtable = actions_page.xpath(
-            "/html/body/font/form/table/tr[3]/td/div/table/tr"
-        )
-
-        for row in bigtable:
-            date = row[0].text_content()
+    def _parse_senate_actions(self, bill: Bill, url: str):
+        try:
+            page = self.get(url).content
+        except HTTPError:
+            self.error(f"500 Error, unable to fetch {url}")
+            return
+        page = lxml.html.fromstring(page)
+        for row in page.cssselect("table tbody tr"):
+            tds = row.cssselect("td")
+            date = tds[0].text_content().strip()
             date = dt.datetime.strptime(date, "%m/%d/%Y")
-            action = row[1].text_content()
+            action = tds[1].text_content().strip()
             actor = senate_get_actor_from_action(action)
             type_class = self._get_action(actor, action)
             bill.add_action(
@@ -308,61 +324,72 @@ class MOBillScraper(Scraper, LXMLMixin):
                 classification=type_class,
             )
 
-    def _parse_senate_cosponsors(self, bill, url):
-        bill.add_source(url)
-        cosponsors_page = self.get(url).text
-        cosponsors_page = lxml.html.fromstring(cosponsors_page)
-        # cosponsors are all in a table
-        cosponsors = cosponsors_page.xpath('//table[@id="dgCoSponsors"]/tr/td/a')
+    def _parse_senate_amends(self, bill: Bill, url: str):
+        try:
+            page = self.get(url)
+        except HTTPError:
+            self.error(f"500 Error, unable to fetch {url}")
+            return
+        if "No amendments available for this bill" in page.text:
+            return
 
-        for cosponsor_row in cosponsors:
-            # cosponsors include district, so parse that out
-            cosponsor_string = cosponsor_row.text_content()
-            cosponsor = clean_text(cosponsor_string)
-            cosponsor = cosponsor.split(",")[0]
+        page = lxml.html.fromstring(page.content)
+        for link in page.cssselect("div.link-card-stack a"):
+            link_url = link.xpath("@href")[0]
+            link_text = " ".join(link.text_content().split())
 
-            # they give us a link to the congressperson, so we might
-            # as well keep it.
-            if cosponsor_row.attrib.get("href"):
-                # cosponsor_url = cosponsor_row.attrib['href']
-                bill.add_sponsorship(
-                    cosponsor,
-                    entity_type="person",
-                    classification="cosponsor",
-                    primary=False,
+            if "adopted" in link_text.lower():
+                bill.add_version_link(
+                    link_text,
+                    link_url,
+                    # "SA 1 to SS for SCS S offered" is an amendment; "SS ..." substitutes are full text
+                    classification=(
+                        "amendment" if re.search(r"\bSA \d", link_text) else ""
+                    ),
+                    media_type="application/pdf",
+                    on_duplicate="ignore",
                 )
             else:
-                bill.add_sponsorship(
-                    cosponsor,
-                    entity_type="person",
-                    classification="cosponsor",
-                    primary=False,
+                bill.add_document_link(
+                    link_text,
+                    link_url,
+                    media_type="application/pdf",
+                    on_duplicate="ignore",
                 )
 
     def _scrape_upper_chamber(self, session):
         self.info("Scraping bills from upper chamber.")
 
-        year2 = "%02d" % (int(session[:4]) % 100)
-
-        # Save the root URL, since we'll use it later.
-        bill_root = f"http://www.senate.mo.gov/{year2}info/BTS_Web/"
-        index_url = f"{bill_root}BillList.aspx?SessionType={self.session_type(session)}"
+        index_url = f"https://www.senate.mo.gov/BillTracking/Bills/BillList?year={session[:4]}&session={self.session_type(session)}"
 
         index_page = self.get(index_url).text
         index_page = lxml.html.fromstring(index_page)
-        # Each bill is in it's own table (nested within a larger table).
-        bill_tables = index_page.xpath("//a[@id]")
 
-        if not bill_tables:
-            return
+        for card_header in index_page.cssselect("div.bill-card-header"):
+            bill_sponsor_link = None
+            bill_identifier_element = card_header.cssselect("div.bill-number a")
+            if not bill_identifier_element:
+                self.warning("Missing bill identifier element. Skipping.")
+                continue
 
-        for bill_table in bill_tables:
-            # Here we just search the whole table string to get the BillID that
-            # the MO senate site uses.
-            if re.search(r"dgBillList.*hlBillNum", bill_table.attrib["id"]):
-                yield from self._parse_senate_billpage(
-                    bill_root + bill_table.attrib.get("href"), session
+            link_el = bill_identifier_element[0]
+            bill_identifier = link_el.text_content().strip()
+            bill_identifier_link = link_el.get("href")  # None-safe, no IndexError
+
+            # Extract sponsor handler link if present
+            sponsor_elements = card_header.cssselect("div.bill-sponsor-handler div a")
+            if sponsor_elements:
+                bill_sponsor_link = sponsor_elements[0].get("href")
+
+            if bill_identifier_link is None:
+                self.warning(
+                    f"Missing bill identifier link for bill {bill_identifier}. Skipping."
                 )
+                continue
+
+            yield from self._parse_senate_billpage(
+                bill_identifier_link, bill_identifier, bill_sponsor_link, session
+            )
 
     def _scrape_lower_chamber(self, session):
         self.info("Scraping bills from lower chamber.")
@@ -489,8 +516,8 @@ class MOBillScraper(Scraper, LXMLMixin):
     def parse_house_actions(self, response, bill):
         # add actions
         bill_actions = response.xpath("//BillInformation/Action")
-        old_action_url = ""
         votes = []
+        used_rolls = []
 
         for action in bill_actions:
             action_url = (
@@ -528,14 +555,26 @@ class MOBillScraper(Scraper, LXMLMixin):
                     rc_present = ""
                 action_title = f"{action_title} - AYES: {rc_yes} NOES: {rc_no} PRESENT: {rc_present}"
 
+                # the action text doesn't always say which chamber voted,
+                # e.g. "Truly Agreed To and Finally Passed" on a Senate roll call
+                if action.xpath("./SenateJournalStartPage"):
+                    vote_chamber = "upper"
+                elif action.xpath("./HouseJournalStartPage"):
+                    vote_chamber = "lower"
+                else:
+                    vote_chamber = actor
                 vote = VoteEvent(
-                    chamber=actor,
+                    chamber=vote_chamber,
                     motion_text=action_title,
-                    result="pass" if rc_yes > rc_no else "fail",
+                    result="pass" if int(rc_yes or 0) > int(rc_no or 0) else "fail",
                     classification="passage",
                     start_date=TIMEZONE.localize(action_date),
                     bill=bill,
                 )
+                vote.set_count("yes", int(rc_yes or 0))
+                vote.set_count("no", int(rc_no or 0))
+                vote.set_count("other", int(rc_present or 0))
+                self._add_journal_roll(vote, action, bill, used_rolls)
 
                 vote.add_source(action_url)
                 votes.append(vote)
@@ -546,10 +585,6 @@ class MOBillScraper(Scraper, LXMLMixin):
                 chamber=actor,
                 classification=type_class,
             )
-            if old_action_url != action_url:
-                bill.add_source(action_url)
-
-            old_action_url = action_url
 
             # get journals (uncomments if this script needs)
             # journal_link = action.xpath('./JournalLink/text()').get()
@@ -579,6 +614,115 @@ class MOBillScraper(Scraper, LXMLMixin):
             #         on_duplicate="ignore",
             #     )
         return votes
+
+    @lru_cache(maxsize=None)
+    def _journal_rolls(self, url):
+        try:
+            filename, _ = self.urlretrieve(url)
+        except HTTPError:
+            self.warning(f"Could not fetch journal {url}")
+            return [], None
+        text = convert_pdf(filename, "text").decode("utf-8", "replace")
+        os.remove(filename)
+        # House rolls list the Speaker as "Mr. Speaker"
+        speaker = re.search(
+            r"\bSpeaker ([A-Z][a-z]+) (?:in the Chair|resumed the Chair)", text
+        )
+        return parse_journal_rolls(split_journal_pages(text)), (
+            speaker.group(1) if speaker else None
+        )
+
+    @lru_cache(maxsize=None)
+    def _senate_journals(self, year):
+        url = f"https://www.senate.mo.gov/journallist/?SelectedYear={year}"
+        # e.g. /26info/Journals/RDay6205061522-1559.pdf: day 62, May 6, pages 1522-1559.
+        # R is the regular session, V the veto session, T1/T2 extraordinary sessions.
+        # A few files are named "Rday" instead.
+        return [
+            (prefix, mmdd, int(start), int(end), f"https://www.senate.mo.gov{path}")
+            for path, prefix, mmdd, start, end in set(
+                re.findall(
+                    r"(/\d\dinfo/Journals/([A-Z]\d?)[Dd]ay\d\d(\d{4})(\d+)-(\d+)\.pdf)",
+                    self.get(url).text,
+                )
+            )
+        ]
+
+    def _senate_journal_url(self, page, date):
+        session = self._session_id
+        prefixes = ("R", "V") if len(session) == 4 else (f"T{session[-1]}",)
+        candidates = [
+            (mmdd, url)
+            for prefix, mmdd, start, end, url in self._senate_journals(session[:4])
+            if prefix in prefixes and start <= page <= end
+        ]
+        if not candidates:
+            return None
+        # veto session pages restart at 1, so take the journal closest to the action date
+        day = int(date[5:7] + date[8:10])
+        return min(candidates, key=lambda c: abs(int(c[0]) - day))[1]
+
+    def _add_journal_roll(self, vote, action, bill, used_rolls):
+        """Add voter names from the House or Senate journal roll call this action cites."""
+        senate = action.xpath("./SenateJournalStartPage/text()")
+        house = action.xpath("./HouseJournalStartPage/text()")
+        date = action.xpath("./PubDate/text()")[0]
+        if senate:
+            start = int(senate[0])
+            end = int((action.xpath("./SenateJournalEndPage/text()") or senate)[0])
+            url = self._senate_journal_url(start, date)
+        elif house:
+            start = int(house[0])
+            end = int((action.xpath("./HouseJournalEndPage/text()") or house)[0])
+            url = (action.xpath("./JournalLink/text()") or [""])[0].split("#")[0]
+        else:
+            self._roll_stats["no journal page"] += 1
+            return
+        if not url or not url.endswith(".pdf"):
+            self._roll_stats["no journal"] += 1
+            return
+
+        rolls, speaker = self._journal_rolls(url)
+        counts = {c["option"]: c["value"] for c in vote.counts}
+        # combined bills are cited as e.g. "HCS HBs 1663, 1607 & 1973"
+        prefix, number = bill.identifier.split()
+        bill_re = re.compile(rf"\b{prefix}s?\s+(?:\d+\s*(?:,|&|and)\s*)*{number}\b")
+        status = "no roll in journal"
+        for roll in rolls:
+            if (
+                id(roll) in used_rolls
+                or not start <= (roll["page"] or 0) <= end + 1
+                or not bill_re.search(roll["context"])
+            ):
+                continue
+            yes = roll["counts"].get("ayes", roll["counts"].get("yeas"))
+            no = roll["counts"].get("noes", roll["counts"].get("nays"))
+            if (yes, no, roll["counts"].get("present", 0)) != (
+                counts["yes"],
+                counts["no"],
+                counts["other"],
+            ):
+                status = "counts differ from journal"
+                continue
+            used_rolls.append(id(roll))
+            if not roll["complete"]:
+                status = "journal names don't match its counts"
+                break
+            for key, count in roll["counts"].items():
+                if ROLL_OPTIONS[key] in ("absent", "excused", "abstain"):
+                    vote.set_count(ROLL_OPTIONS[key], count)
+            for option, name in roll["votes"]:
+                if name == "Mr. Speaker" and speaker:
+                    name = speaker
+                vote.vote(option, name)
+            vote.add_source(url)
+            status = "full roll"
+            break
+        self._roll_stats[status] += 1
+        if status != "full roll":
+            self.info(
+                f"{bill.identifier} {vote.motion_text}: {status} ({url} p. {start})"
+            )
 
     # Get the house bill versions
     def parse_house_bill_versions(self, response, bill):
@@ -635,7 +779,11 @@ class MOBillScraper(Scraper, LXMLMixin):
             else:
                 mimetype = "text/html"
             bill.add_version_link(
-                summary_name, path, media_type=mimetype, on_duplicate="ignore"
+                summary_name,
+                path,
+                classification="amendment",
+                media_type=mimetype,
+                on_duplicate="ignore",
             )
 
         # house fiscal notes
@@ -680,12 +828,15 @@ class MOBillScraper(Scraper, LXMLMixin):
         # special sessions and other year manipulation messes up the session variable
         # but we need it for correct output
         self._session_id = session
+        self._roll_stats = Counter()
 
         if chamber in ["upper", None]:
             self._scrape_senate_subjects(session)
             yield from self._scrape_upper_chamber(session)
         if chamber in ["lower", None]:
             yield from self._scrape_lower_chamber(session)
+
+        self.info(f"Journal roll calls: {dict(self._roll_stats)}")
 
         if len(self._bad_urls) > 0:
             self.warning("WARNINGS:")

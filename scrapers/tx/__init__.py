@@ -88,15 +88,15 @@ class Texas(State):
         {
             "_scraped_name": "85(R) - 2017",
             "classification": "primary",
-            "end_date": "2017-06-01",
+            "end_date": "2017-05-29",
             "identifier": "85",
             "name": "85th Legislature (2017)",
-            "start_date": "2017-01-13",
+            "start_date": "2017-01-10",
         },
         {
             "_scraped_name": "85(1) - 2017",
             "classification": "special",
-            "end_date": "2017-08-25",
+            "end_date": "2017-08-15",
             "identifier": "851",
             "name": "85nd Legislature, 1st Called Session (2017)",
             "start_date": "2017-07-18",
@@ -104,19 +104,20 @@ class Texas(State):
         {
             "_scraped_name": "86(R) - 2019",
             "classification": "primary",
-            "end_date": "2019-05-29",
+            "end_date": "2019-05-27",
             "identifier": "86",
             "name": "86th Legislature (2019)",
-            "start_date": "2019-01-10",
+            "start_date": "2019-01-08",
         },
         {
             "_scraped_name": "87(R) - 2021",
             "classification": "primary",
-            "end_date": "2021-05-27",
+            "end_date": "2021-05-31",
             "identifier": "87",
             "name": "87th Legislature (2021)",
-            "start_date": "2019-01-08",
+            "start_date": "2021-01-12",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "87(1) - 2021",
@@ -126,6 +127,7 @@ class Texas(State):
             "name": "87th Legislature, 1st Called Session (2021)",
             "start_date": "2021-07-08",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "87(2) - 2021",
@@ -135,6 +137,7 @@ class Texas(State):
             "name": "87th Legislature, 2nd Called Session (2021)",
             "start_date": "2021-08-07",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "87(3) - 2021",
@@ -144,6 +147,7 @@ class Texas(State):
             "name": "87th Legislature, 3rd Called Session (2021)",
             "start_date": "2021-09-20",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         # date source: https://lrl.texas.gov/sessions/sessionyears.cfm
         {
@@ -154,6 +158,7 @@ class Texas(State):
             "start_date": "2023-01-10",
             "end_date": "2023-05-29",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "88(1) - 2023",
@@ -163,6 +168,7 @@ class Texas(State):
             "start_date": "2023-05-29",
             "end_date": "2023-06-27",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "88(2) - 2023",
@@ -172,6 +178,7 @@ class Texas(State):
             "start_date": "2023-06-27",
             "end_date": "2023-07-13",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "88(3) - 2023",
@@ -179,27 +186,30 @@ class Texas(State):
             "identifier": "883",
             "name": "88th Legislature, 3rd Called Session (2023)",
             "start_date": "2023-10-09",
-            "end_date": "2023-11-08",
+            "end_date": "2023-11-07",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "88(4) - 2023",
             "classification": "special",
             "identifier": "884",
             "name": "88th Legislature, 4th Called Session (2023)",
-            "start_date": "2023-11-08",
+            "start_date": "2023-11-07",
             # TODO: correct end date
-            "end_date": "2023-11-17",
+            "end_date": "2023-12-05",
             "active": False,
+            "extras": {"house_speaker": "Phelan"},
         },
         {
             "_scraped_name": "89(R) - 2025",
             "classification": "regular",
             "identifier": "89R",
             "name": "89th Legislature (2025)",
-            "start_date": "2025-01-10",
+            "start_date": "2025-01-14",
             "end_date": "2025-06-02",
             "active": False,
+            "extras": {"house_speaker": "Burrows"},
         },
         {
             "_scraped_name": "89(1) - 2025",
@@ -209,15 +219,27 @@ class Texas(State):
             "start_date": "2025-07-21",
             "end_date": "2025-08-15",
             "active": False,
+            "extras": {"house_speaker": "Burrows"},
         },
         {
             "_scraped_name": "89(2) - 2025",
             "classification": "special",
             "identifier": "892",
             "name": "89th Legislature, 2nd Called Session (2025)",
-            "start_date": "2025-08-18",
-            "end_date": "2025-09-18",  # Estimated
+            "start_date": "2025-08-15",
+            "end_date": "2025-09-04",
+            "active": False,
+            "extras": {"house_speaker": "Burrows"},
+        },
+        {
+            "_scraped_name": "90(R) - 2027",
+            "classification": "regular",
+            "identifier": "90R",
+            "name": "90th Legislature (2027)",
+            "start_date": "2027-01-12",
+            "end_date": "2027-05-31",
             "active": True,
+            "extras": {"house_speaker": ""},
         },
         # TODO: Re-enable vote scraper when adding next regular session
     ]

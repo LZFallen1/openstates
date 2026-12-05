@@ -1,6 +1,6 @@
 import re
-from collections import namedtuple, defaultdict, Iterable
-from six import string_types
+from collections import namedtuple, defaultdict
+from collections.abc import Iterable
 
 
 class Rule(namedtuple("Rule", "regexes types stop attrs")):
@@ -17,25 +17,35 @@ class Rule(namedtuple("Rule", "regexes types stop attrs")):
     """
 
     def __new__(
-        _cls, regexes, types=None, stop=False, flexible_whitespace=True, **kwargs
+        _cls,
+        regexes,
+        types=None,
+        stop=False,
+        flexible_whitespace=True,
+        flags=re.IGNORECASE,
+        **kwargs,
     ):
         "Create new instance of Rule(regex, types, attrs, stop)"
 
         # Regexes can be a string, regex, or sequence.
-        if isinstance(regexes, string_types) or hasattr(regexes, "match"):
+        if isinstance(regexes, str) or hasattr(regexes, "match"):
             regexes = (regexes,)
         compiled_regexes = []
-        # pre-compile any string regexes
+        # pre-compile any string regexes. Strings default to case-insensitive
+        # since action text from upstream tends to drift between
+        # "Passed"/"PASSED"/"passed"; pass flags=0 to a Rule to opt back into
+        # case-sensitive matching. Already-compiled regex objects pass through
+        # untouched.
         for regex in regexes:
-            if isinstance(regex, string_types):
+            if isinstance(regex, str):
                 if flexible_whitespace:
-                    c_regex = re.sub(r"\s{1,4}", r"\\s{,10}", regex)
-                compiled_regexes.append(re.compile(c_regex))
+                    regex = re.sub(r"\s{1,4}", r"\\s{,10}", regex)
+                compiled_regexes.append(re.compile(regex, flags))
             else:
                 compiled_regexes.append(regex)
 
         # Types can be a string or a sequence.
-        if isinstance(types, string_types):
+        if isinstance(types, str):
             types = set([types])
         types = set(types or [])
 
@@ -80,7 +90,6 @@ class BaseCategorizer(object):
         return_val = defaultdict(set)
 
         for rule in self.rules:
-
             attrs = rule.match(text)
 
             # matched if attrs is not None - empty attr dict means a match
@@ -100,7 +109,7 @@ class BaseCategorizer(object):
                     break
 
         # set type
-        return_val["classification"] = list(types)
+        return_val["classification"] = sorted(types)
 
         # run post-categorize hook
         return_val = self.post_categorize(return_val)
@@ -117,17 +126,15 @@ class BaseCategorizer(object):
 
         # Get rid of defaultdict.
         for k, v in attrs.items():
-
             # Skip empties.
             if not isinstance(v, Iterable):
                 continue
 
-            if not isinstance(v, string_types):
-                v = list(filter(None, v))
-
             # Get rid of sets.
             if isinstance(v, set):
-                v = list(v)
+                v = sorted(filter(None, v))
+            elif not isinstance(v, str):
+                v = list(filter(None, v))
 
             # Some vals should be strings, not seqs.
             if k == "actor" and len(v) == 1:
